@@ -64,9 +64,9 @@
 
 ### T-06　輸入錄製、確定性重播與黃金雜湊測試
 - 指派：agy（Antigravity 主力）
-- 輸入檔案：`src/sim/replay.ts`、`src/debug/recorder.ts`、`tests/golden/`、`tests/fixtures/scripts/`、`tests/replay.test.ts`、`package.json`、`logs/T-06.md`
-- 做什麼：錄製格式為每幀輸入位元遮罩清單＋設定檔雜湊＋隨機種子＋調參事件（生效幀號＋新設定內容）；重播以錄製輸入驅動 `step`，逐幀計算狀態雜湊（使用 T-02 的 `src/sim/hash.ts`，不另建雜湊實作）；黃金測試使用凍結的 `tests/fixtures/golden-tunables.json` 與固定輸入腳本，逐幀雜湊存入 `tests/golden/`；新增 script `golden:update` 供刻意變更時重新產生黃金檔。對應第 9.2、9.4、10.9 節。
-- 驗收方式：`npx vitest run` 通過，包含黃金雜湊測試、「同一紀錄重播兩次逐幀雜湊與狀態日誌逐行一致」、含調參事件的紀錄重播結果與當時執行一致。
+- 輸入檔案：`src/sim/replay.ts`、`src/sim/hash.ts`、`src/debug/recorder.ts`、`tests/golden/`、`tests/fixtures/scripts/`、`tests/replay.test.ts`、`package.json`、`logs/T-06.md`
+- 做什麼：錄製格式為每幀輸入位元遮罩清單＋設定檔雜湊＋隨機種子＋調參事件（生效幀號＋新設定內容）；重播以錄製輸入驅動 `step`，逐幀計算狀態雜湊（使用 T-02 的 `src/sim/hash.ts`，不另建雜湊實作）；黃金測試使用凍結的 `tests/fixtures/golden-tunables.json` 與固定輸入腳本，逐幀雜湊存入 `tests/golden/`；新增 script `golden:update` 供刻意變更時重新產生黃金檔。（總指揮 2026-12-18 追加）更新 `src/sim/hash.ts`，讓 `hashSimState` 涵蓋 T-03／T-04／T-05 新增的全部 `SimState` 與 `PlayerState` 欄位（含 `prevInputMask`、`inputBuffer`、牆面接觸、土狼與蹬牆鎖定計數、`inCombat`、`spawn`、`hitAttackInstanceIds` 等），欄位順序固定。對應第 9.2、9.4、10.9 節。
+- 驗收方式：`npx vitest run` 通過，包含黃金雜湊測試、「同一紀錄重播兩次逐幀雜湊與狀態日誌逐行一致」、含調參事件的紀錄重播結果與當時執行一致；（總指揮追加）新增測試逐一修改 `SimState` 每個欄位（含巢狀與陣列欄位），驗證每個欄位改變都會改變狀態雜湊，且測試以型別或欄位列舉確保日後新增欄位未納入雜湊時會失敗。
 - 依賴：T-05
 - 狀態：[ ] 待做
 
