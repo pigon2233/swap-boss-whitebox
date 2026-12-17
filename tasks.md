@@ -80,7 +80,8 @@
 
 ### T-08　三段平 A 與同鍵雙模衝刺
 - 指派：agy（Antigravity 主力）
-- 輸入檔案：`src/sim/melee.ts`、`src/sim/dash.ts`、`src/sim/player.ts`、`src/sim/step.ts`、`src/sim/hitbox.ts`、`src/sim/state.ts`、`src/render/scene.ts`、`config/tunables.json`、`tests/helpers/fake-target.ts`、`tests/melee.test.ts`、`tests/dash.test.ts`、`tests/golden/`、`logs/T-08.md`
+- 輸入檔案：`src/sim/melee.ts`、`src/sim/dash.ts`、`src/sim/player.ts`、`src/sim/step.ts`、`src/sim/hitbox.ts`、`src/sim/state.ts`、`src/render/scene.ts`、`config/tunables.json`、`tests/helpers/fake-target.ts`、`tests/melee.test.ts`、`tests/dash.test.ts`、`tests/golden/`、`src/sim/hash.ts`、`tests/replay.test.ts`、`logs/T-08.md`
+- 總指揮追加（2026-12-18）：若新增 `SimState`／`PlayerState` 欄位，必須同步加入 `src/sim/hash.ts` 的 `hashSimState` 與 `tests/replay.test.ts` 的全欄位雜湊涵蓋測試；若刻意的結構變更影響黃金重播，必要時才執行 `npm run golden:update`，並在 `logs/<id>.md` 寫明原因與差異。
 - 做什麼：三段平 A，起手／判定中／後搖分開記錄；橫劈、上劈、下劈輸入方式、空中平 A、連段接續與重置、判定框、傷害 1/1/2；下劈命中回彈並重置空中一般衝刺次數；Hitbox 與 AttackInstanceID；同鍵雙模衝刺依第 2.1、8、10.3 節：戰鬥中無敵衝刺就緒則發動並進冷卻，否則一般衝刺；脫戰永遠無敵衝刺且不進冷卻；衝刺速度模型、結束截斷、冷卻從衝刺結束當幀起算、空中次數；無敵幀獨立計數器；平 A 後搖可被衝刺取消；渲染補上平 A 判定框與兩種衝刺的顏色區分、無敵衝刺就緒顏色。測試以 `tests/helpers/fake-target.ts` 注入假目標。
 - 驗收方式：`npx vitest run` 通過，涵蓋：各階段幀數、三段傷害、連段接續窗口、下劈回彈、雙模選擇條件、冷卻只在戰鬥中倒數且從結束當幀起算、衝刺位移 180px／160px、結束時速度截斷、空中一般衝刺 1 次、無敵幀獨立；黃金測試全綠或附重新產生理由。
 - 依賴：T-06、T-07
@@ -88,7 +89,9 @@
 
 ### T-09　放置紀錄點與紀錄點管理
 - 指派：agy（Antigravity 主力）
-- 輸入檔案：`src/sim/marker.ts`、`src/sim/player.ts`、`src/sim/step.ts`、`src/sim/state.ts`、`src/render/scene.ts`、`tests/marker.test.ts`、`tests/golden/`、`logs/T-09.md`
+- 輸入檔案：`src/sim/marker.ts`、`src/sim/player.ts`、`src/sim/step.ts`、`src/sim/state.ts`、`src/render/scene.ts`、`tests/marker.test.ts`、`tests/golden/`、`src/sim/hash.ts`、`tests/replay.test.ts`、`logs/T-09.md`
+- 總指揮追加（2026-12-18）：若新增 `SimState`／`PlayerState` 欄位，必須同步加入 `src/sim/hash.ts` 的 `hashSimState` 與 `tests/replay.test.ts` 的全欄位雜湊涵蓋測試；若刻意的結構變更影響黃金重播，必要時才執行 `npm run golden:update`，並在 `logs/<id>.md` 寫明原因與差異。
+- 總指揮追加（2026-12-18）：`resetWhiteboxState` 位於 `src/sim/state.ts`（本卡清單內），重置清除紀錄點接在該函式；Dead 進入點在 `src/sim/damage.ts`（不在清單內，不准改），Dead 清除紀錄點改在 `src/sim/step.ts` 依受擊結算結果（致命傷）處理。
 - 做什麼：獨立按鍵在腳下放置紀錄點，按下當幀生成，之後 15F 後搖；場上最多 2 個，放第 3 個移除最舊的（FIFO，不論剩餘次數）；每點 `usesLeft = 2`；放置冷卻 180F，只在戰鬥中計算，脫戰立即就緒；後搖可被衝刺取消（換位取消由 T-11 接上）；Hazard 區禁止放點；空中放點無效；Dead 與重置時清除全部紀錄點；渲染顯示紀錄點與剩餘次數。對應第 3、6 節漏洞 05、第 8、10.6 節。
 - 驗收方式：`npx vitest run` 通過，涵蓋：第 3 個點移除最舊點、放置冷卻、脫戰冷卻重置、後搖可被衝刺取消、注入的 Hazard 禁止放點、空中放點無效、Dead 與重置清除紀錄點；黃金測試全綠或附重新產生理由。
 - 依賴：T-08
@@ -96,7 +99,8 @@
 
 ### T-10　4F 換位核心：選點、交換、推擠與取消
 - 指派：agy（Antigravity 主力）
-- 輸入檔案：`src/sim/swap.ts`、`src/sim/marker.ts`、`src/sim/player.ts`、`src/sim/step.ts`、`src/sim/state.ts`、`src/render/scene.ts`、`tests/swap-core.test.ts`、`tests/golden/`、`logs/T-10.md`
+- 輸入檔案：`src/sim/swap.ts`、`src/sim/marker.ts`、`src/sim/player.ts`、`src/sim/step.ts`、`src/sim/state.ts`、`src/render/scene.ts`、`tests/swap-core.test.ts`、`tests/golden/`、`src/sim/hash.ts`、`tests/replay.test.ts`、`logs/T-10.md`
+- 總指揮追加（2026-12-18）：若新增 `SimState`／`PlayerState` 欄位，必須同步加入 `src/sim/hash.ts` 的 `hashSimState` 與 `tests/replay.test.ts` 的全欄位雜湊涵蓋測試；若刻意的結構變更影響黃金重播，必要時才執行 `npm run golden:update`，並在 `logs/<id>.md` 寫明原因與差異。
 - 做什麼：從 Idle、Run、Air 發動換位的核心流程，依第 2.2、10.5 節：方向選點（夾角 ≤ 45° 的整數判定、取最近、同距取較新、無方向或無候選取最新）；玩家移到目標點；紀錄點在第 3 幀移到玩家原位；4F 傳送第 1–2 幀受擊框在原位、第 3–4 幀在目標點；第 3 幀依固定順序 N → S → E → W → NE → NW → SE → SW、d = 1..16 推擠；推擠失敗取消的結果；期間暫停重力、凍結速度，第 5 幀還原並依著地進入 Air 或 Idle/Run；保留完整速度、朝向不變；成功換位 usesLeft − 1，歸零銷毀；兩次成功換位間隔至少 8F；傳送中受擊與 Hazard 落點依傳送中受擊規則，第 5 幀起套用硬直與擊退；傳送中 HP 歸零跑完 4F 後進 Dead。本卡不做從其他狀態取消進入換位，留 T-11。
 - 驗收方式：`npx vitest run` 通過，涵蓋：方向選點各情況、第 3 幀紀錄點才移動、推擠順序與 16px 上限、取消後位置／狀態／速度／不消耗次數／不計 8F、usesLeft 歸零銷毀、8F 間隔、注入 Hazard 落點於第 3 幀後受傷並延後硬直、傳送中致命傷第 5 幀進 Dead；黃金測試全綠或附重新產生理由。
 - 依賴：T-09
@@ -116,7 +120,8 @@
 
 ### T-12　資料驅動的五招原型木樁 Boss
 - 指派：agy（Antigravity 主力）
-- 輸入檔案：`src/sim/boss/boss.ts`、`src/sim/boss/moves.ts`、`src/sim/boss/scheduler.ts`、`src/sim/step.ts`、`src/sim/state.ts`、`src/sim/damage.ts`、`src/sim/marker.ts`、`src/render/scene.ts`、`config/tunables.json`、`tests/boss.test.ts`、`tests/golden/`、`logs/T-12.md`
+- 輸入檔案：`src/sim/boss/boss.ts`、`src/sim/boss/moves.ts`、`src/sim/boss/scheduler.ts`、`src/sim/step.ts`、`src/sim/state.ts`、`src/sim/damage.ts`、`src/sim/marker.ts`、`src/render/scene.ts`、`config/tunables.json`、`tests/boss.test.ts`、`tests/golden/`、`src/sim/hash.ts`、`tests/replay.test.ts`、`logs/T-12.md`
+- 總指揮追加（2026-12-18）：若新增 `SimState`／`PlayerState` 欄位，必須同步加入 `src/sim/hash.ts` 的 `hashSimState` 與 `tests/replay.test.ts` 的全欄位雜湊涵蓋測試；若刻意的結構變更影響黃金重播，必要時才執行 `npm run golden:update`，並在 `logs/<id>.md` 寫明原因與差異。
 - 做什麼：依第 5、10.7 節實作 BossMove 資料（前搖、判定、後搖、判定框、傷害、markerEffect），5 招：全場地板掃擊、連三段突進、抹點震波、落點陷阱、大招收招硬直；排程：開場 60F、權重 3:3:2:2、不連出同招、掃擊後固定接收招硬直，隨機只用狀態內種子 RNG；Boss 血量 40、被平 A 不硬直；Boss 判定接入 T-05 的受擊入口；重置時 Boss 回初始狀態；渲染補上 Boss、預兆與判定框色塊。
 - 驗收方式：`npx vitest run` 通過，涵蓋：每招前搖／判定／後搖幀數、掃擊只打地板 48px 內、突進三段各自獨立 AttackInstanceID、抹點震波判定第 1 幀清除半徑內紀錄點、落點陷阱鎖定最新點且無點時鎖玩家位置、排程不連出同招且掃擊後接收招硬直、同種子排程相同、平 A 對 Boss 扣血；黃金測試全綠或附重新產生理由。
 - 依賴：T-11
