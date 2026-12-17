@@ -1,4 +1,4 @@
-// src/sim/state.ts｜模擬狀態型別與每幀整數斷言入口（GDD 第 2.1、9.2、10.1、10.6、10.9 節）。
+// src/sim/state.ts｜模擬狀態型別、白盒重置與每幀整數斷言入口（GDD 第 2.1、9.2、10.1、10.4、10.6、10.8、10.9 節）。
 
 import {
   assertInputBufferState,
@@ -14,6 +14,7 @@ import {
   type AxisValue,
   type InputMask,
 } from './input';
+import { createStateTransitionEvent, type StateTransitionEvent } from './log';
 import { createRngState, type RngState } from './rng';
 import type { WorldData } from './world';
 
@@ -73,14 +74,20 @@ export interface PlayerState {
   readonly wallJumpLockFrames: number;
   /** 蹬牆跳輸入鎖定要忽略的朝牆方向（-1 左牆、1 右牆、0 無鎖定）。 */
   readonly wallJumpLockDir: AxisValue;
+  /** 本輪已對玩家實際結算過傷害的 AttackInstanceID 清單（同一 ID 不重複扣血，GDD 第 9.3 節）。 */
+  readonly hitAttackInstanceIds: readonly number[];
 }
 
-/** 頂層模擬狀態（RNG 內部狀態、上一幀輸入遮罩與單格輸入緩衝皆置於模擬狀態內）。 */
+/** 頂層模擬狀態（RNG 內部狀態、上一幀輸入遮罩、單格輸入緩衝與戰鬥狀態皆置於模擬狀態內）。 */
 export interface SimState {
   readonly frame: number;
   readonly rng: RngState;
   readonly prevInputMask: InputMask;
   readonly inputBuffer: InputBufferState;
+  /** 是否處於戰鬥中（GDD 第 10.4 節：白盒房間從載入或重置起為 true，直到下一次重置）。 */
+  readonly inCombat: boolean;
+  /** 白盒起始出生點座標（供自動重置與 reset 輸入還原玩家位置）。 */
+  readonly spawn: SpawnPoint;
   readonly player: PlayerState;
 }
 
@@ -89,19 +96,34 @@ export interface SpawnPoint {
   readonly y: number;
 }
 
+/** 白盒重置選項（純函式，不修改傳入狀態）。 */
+export interface WhiteboxResetOptions {
+  /** 重置後的新幀號（預設沿用 state.frame）。 */
+  readonly nextFrame?: number;
+  /** 重置後的上一幀輸入遮罩（於 step 內呼叫時填入本幀 held 遮罩，避免按住 reset 連發重置）。 */
+  readonly prevInputMask?: InputMask;
+  /** 狀態轉換日誌觸發原因（預設 'whitebox_reset'）。 */
+  readonly reason?: string;
+  /** 狀態轉換日誌所記錄的幀號（預設 state.frame）。 */
+  readonly transitionFrame?: number;
+}
+
+/** 白盒重置回傳結果（包含全新模擬狀態與狀態轉換事件）。 */
+export interface WhiteboxResetResult {
+  readonly state: SimState;
+  readonly event: StateTransitionEvent;
+}
+
 /**
- * 依據設定檔與種子建立初始模擬狀態。
- * 所有遊戲初值皆由 config 讀取，不在此處寫死任何遊戲數值。
- * 若提供 world，會依出生碰撞盒與地形接觸狀態初始化著地／貼牆旗標與初始狀態（Idle／Air）。
+ * 依據設定檔與出生點建立乾淨的初始玩家狀態。
+ * 所有遊戲數值皆從 config 讀取，不在此處寫死任何遊戲數值。
  */
-export function createInitialSimState(
+function buildInitialPlayerState(
   config: TunablesConfig,
-  seed: number,
-  spawn: SpawnPoint = { x: 0, y: 0 },
+  spawnX: number,
+  spawnY: number,
   world?: WorldData,
-): SimState {
-  const spawnX = assertSafeInteger(spawn.x, 'spawn.x');
-  const spawnY = assertSafeInteger(spawn.y, 'spawn.y');
+): PlayerState {
   const width = assertSafeInteger(config.player.hitbox.width, 'config.player.hitbox.width');
   const height = assertSafeInteger(config.player.hitbox.height, 'config.player.hitbox.height');
   const hp = assertSafeInteger(config.player.hp, 'config.player.hp');
@@ -112,41 +134,59 @@ export function createInitialSimState(
   let onWallRight = false;
 
   if (world !== undefined) {
-    const contacts = getSolidContacts(
-      { x: spawnX, y: spawnY, width, height },
-      world,
-    );
+    const contacts = getSolidContacts({ x: spawnX, y: spawnY, width, height }, world);
     onGround = contacts.onGround;
     onWallLeft = contacts.onWallLeft;
     onWallRight = contacts.onWallRight;
     initialState = onGround ? 'Idle' : 'Air';
   }
 
+  return {
+    state: initialState,
+    stateFrame: 0,
+    x: spawnX,
+    y: spawnY,
+    vx: 0,
+    vy: 0,
+    width,
+    height,
+    facing: 1,
+    hp,
+    invulnFrames: 0,
+    onGround,
+    onWallLeft,
+    onWallRight,
+    coyoteFrames: 0,
+    jumpCutApplied: false,
+    wallJumpLockFrames: 0,
+    wallJumpLockDir: 0,
+    hitAttackInstanceIds: [],
+  };
+}
+
+/**
+ * 依據設定檔與種子建立初始模擬狀態。
+ * 所有遊戲初值皆由 config 讀取，不在此處寫死任何遊戲數值。
+ * 若提供 world，會依出生碰撞盒與地形接觸狀態初始化著地／貼牆旗標與初始狀態（Idle／Air）。
+ * 依 GDD 第 10.4 節：白盒房間從載入或重置起 inCombat = true。
+ */
+export function createInitialSimState(
+  config: TunablesConfig,
+  seed: number,
+  spawn: SpawnPoint = { x: 0, y: 0 },
+  world?: WorldData,
+): SimState {
+  const spawnX = assertSafeInteger(spawn.x, 'spawn.x');
+  const spawnY = assertSafeInteger(spawn.y, 'spawn.y');
+
   const state: SimState = {
     frame: 0,
     rng: createRngState(seed),
     prevInputMask: INPUT_MASK_NONE,
     inputBuffer: createEmptyInputBuffer(),
-    player: {
-      state: initialState,
-      stateFrame: 0,
-      x: spawnX,
-      y: spawnY,
-      vx: 0,
-      vy: 0,
-      width,
-      height,
-      facing: 1,
-      hp,
-      invulnFrames: 0,
-      onGround,
-      onWallLeft,
-      onWallRight,
-      coyoteFrames: 0,
-      jumpCutApplied: false,
-      wallJumpLockFrames: 0,
-      wallJumpLockDir: 0,
-    },
+    inCombat: true,
+    spawn: { x: spawnX, y: spawnY },
+    player: buildInitialPlayerState(config, spawnX, spawnY, world),
   };
 
   assertSimStateIntegers(state);
@@ -154,15 +194,83 @@ export function createInitialSimState(
 }
 
 /**
+ * 執行白盒重置（純函式，對應 GDD 第 10.4、10.8 節）：
+ * - 回復滿血、位置回出生點、速度歸零、清空無敵幀與已命中 AttackInstanceID。
+ * - 維持 inCombat = true。
+ * - RNG 回到該輪種子（state.rng.seed）。
+ * - 清空輸入緩衝；紀錄點欄位尚未實作（T-09）時自動略過。
+ * - 記錄一筆狀態轉換事件（from 原狀態 -> 重置後初始狀態）。
+ */
+export function resetWhiteboxState(
+  state: SimState,
+  config: TunablesConfig,
+  world?: WorldData,
+  options?: WhiteboxResetOptions,
+): WhiteboxResetResult {
+  assertSimStateIntegers(state);
+  const spawnX = assertSafeInteger(state.spawn.x, 'state.spawn.x');
+  const spawnY = assertSafeInteger(state.spawn.y, 'state.spawn.y');
+  const nextFrame = assertSafeInteger(options?.nextFrame ?? state.frame, 'reset.nextFrame');
+  const transitionFrame = assertSafeInteger(
+    options?.transitionFrame ?? state.frame,
+    'reset.transitionFrame',
+  );
+  const prevInputMask = assertInputMask(
+    options?.prevInputMask ?? INPUT_MASK_NONE,
+    'reset.prevInputMask',
+  );
+  const reason = options?.reason ?? 'whitebox_reset';
+
+  const resetPlayer = buildInitialPlayerState(config, spawnX, spawnY, world);
+  const nextState: SimState = {
+    frame: nextFrame,
+    rng: createRngState(state.rng.seed),
+    prevInputMask,
+    inputBuffer: createEmptyInputBuffer(),
+    inCombat: true,
+    spawn: { x: spawnX, y: spawnY },
+    player: resetPlayer,
+  };
+
+  assertSimStateIntegers(nextState);
+  const event = createStateTransitionEvent(
+    transitionFrame,
+    state.player.state,
+    resetPlayer.state,
+    reason,
+  );
+  return {
+    state: nextState,
+    event,
+  };
+}
+
+/**
  * 驗證模擬狀態中所有數值欄位皆為安全整數（GDD 第 10.9 節每幀整數斷言），
- * 並驗證上一幀輸入遮罩、單格輸入緩衝與玩家移動狀態之語意合法性。
+ * 並驗證上一幀輸入遮罩、單格輸入緩衝與玩家狀態之語意合法性。
  */
 export function assertSimStateIntegers(state: SimState): void {
   assertAllIntegers(state, 'SimState');
   assertInputMask(state.prevInputMask, 'SimState.prevInputMask');
   assertInputBufferState(state.inputBuffer);
 
+  if (state.frame < 0) {
+    throw new Error(`state.frame 不可為負數，實際值：${state.frame}`);
+  }
+  if (typeof state.inCombat !== 'boolean') {
+    throw new Error(`state.inCombat 必須為布林值，實際型別：${typeof state.inCombat}`);
+  }
+
   const p = state.player;
+  if (p.stateFrame < 0) {
+    throw new Error(`player.stateFrame 不可為負數，實際值：${p.stateFrame}`);
+  }
+  if (p.hp < 0) {
+    throw new Error(`player.hp 不可為負數，實際值：${p.hp}`);
+  }
+  if (p.invulnFrames < 0) {
+    throw new Error(`player.invulnFrames 不可為負數，實際值：${p.invulnFrames}`);
+  }
   if (p.coyoteFrames < 0) {
     throw new Error(`player.coyoteFrames 不可為負數，實際值：${p.coyoteFrames}`);
   }

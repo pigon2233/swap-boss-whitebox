@@ -1,4 +1,4 @@
-// src/sim/step.ts｜固定每幀更新順序之純函式模擬步（GDD 第 9.2、10.1、10.6、10.9 節）。
+// src/sim/step.ts｜固定每幀更新順序之純函式模擬步（GDD 第 9.2、10.1、10.4、10.6、10.8、10.9 節）。
 // 固定更新順序：
 // 1. 輸入取樣（input_sample）
 // 2. 輸入緩衝（input_buffer）
@@ -6,24 +6,28 @@
 // 4. 移動與碰撞（move_and_collide）
 // 5. Hitbox／Hurtbox 結算（hitbox_hurtbox）
 // 6. 計時器（timers）
-// 純函式保證：絕不修改傳入的 state、config 或 world；events 為附加輸出，不屬於模擬狀態、不納入狀態雜湊。
+// 純函式保證：絕不修改傳入的 state、config、world 或 damageSources；events 為附加輸出，不屬於模擬狀態、不納入狀態雜湊。
 
 import {
+  createEmptyInputBuffer,
   tickInputBuffer,
   writeInputBuffer,
   type InputBufferState,
 } from './buffer';
 import { validateTunablesConfig, type TunablesConfig } from './config';
+import { resolvePlayerDamage, type DamageSource } from './damage';
 import { assertSafeInteger } from './fixed';
 import {
   assertInputMask,
+  INPUT_BITS,
   sampleInputFrame,
   type InputFrame,
   type InputMask,
 } from './input';
-import type { SimEvent } from './log';
+import { transitionPlayerState, type SimEvent } from './log';
 import {
   NO_PLAYER_FRAME_MOVE_FLAGS,
+  resolveBasicMoveState,
   stepPlayerMoveAndCollide,
   stepPlayerStateMachine,
   tickPlayerMoveTimers,
@@ -32,6 +36,7 @@ import {
 import type { RngState } from './rng';
 import {
   assertSimStateIntegers,
+  resetWhiteboxState,
   type PlayerState,
   type SimState,
 } from './state';
@@ -62,6 +67,7 @@ export interface StepStageContext {
   readonly input: InputFrame;
   readonly config: TunablesConfig;
   readonly world?: WorldData;
+  readonly inCombat: boolean;
   readonly rng: RngState;
   readonly inputBuffer: InputBufferState;
   readonly player: PlayerState;
@@ -88,17 +94,31 @@ export interface StepHooks {
   readonly onTimers?: StepStageHook;
 }
 
-/** step 函式可選參數（傳入 world 時執行平台移動與碰撞；未傳入時僅執行骨架流程）。 */
+/**
+ * step 函式可選參數：
+ * - 傳入 world 時執行完整白盒房間邏輯（基礎移動、硬直移動、Dead 鎖定、reset 與 Dead 自動重置）；
+ * - 傳入 damageSources 時於階段 5 執行一般化玩家受擊判定；
+ * - 未傳入 world 時維持 T-03 純骨架流程，確保既有骨架測試完全相容。
+ */
 export interface StepOptions {
   readonly world?: WorldData;
+  readonly damageSources?: readonly DamageSource[];
   readonly hooks?: StepHooks;
 }
 
 interface WorkingStepState {
+  inCombat: boolean;
   rng: RngState;
   inputBuffer: InputBufferState;
   player: PlayerState;
   events: SimEvent[];
+}
+
+function clonePlayerForStep(player: PlayerState): PlayerState {
+  return {
+    ...player,
+    hitAttackInstanceIds: [...player.hitAttackInstanceIds],
+  };
 }
 
 function appendEvents(target: SimEvent[], incoming: readonly SimEvent[]): void {
@@ -125,9 +145,10 @@ function applyStageHook(
     input,
     config,
     world,
+    inCombat: working.inCombat,
     rng: { ...working.rng },
     inputBuffer: { ...working.inputBuffer },
-    player: { ...working.player },
+    player: clonePlayerForStep(working.player),
     events: [...working.events],
   };
   const patch = hook(ctx);
@@ -141,7 +162,7 @@ function applyStageHook(
     working.inputBuffer = { ...patch.inputBuffer };
   }
   if (patch.player !== undefined) {
-    working.player = { ...patch.player };
+    working.player = clonePlayerForStep(patch.player);
   }
   if (patch.events !== undefined && patch.events.length > 0) {
     appendEvents(working.events, patch.events);
@@ -152,12 +173,12 @@ function applyStageHook(
  * 推進一個固定 60Hz 模擬步（純函式）。
  *
  * 固定更新順序（GDD 第 9.2 節）：
- * 1. 輸入取樣：依本幀遮罩與 state.prevInputMask 計算按下／放開邊緣與方向軸。
- * 2. 輸入緩衝：依優先序寫入新按下邊緣（TTL = config.input.bufferFrames），新輸入覆蓋舊的。
- * 3. 狀態機：嘗試消耗輸入緩衝並執行狀態轉換（提供 world 時執行玩家基礎移動跳躍／蹬牆跳）。
- * 4. 移動與碰撞：更新水平加減速、重力、可變跳躍截斷、貼牆滑落與純整數 AABB 碰撞解析。
- * 5. Hitbox／Hurtbox 結算：攻擊與受擊判定（骨架；後續卡片接入）。
- * 6. 計時器：未消耗的緩衝於幀末 TTL - 1；更新土狼時間與蹬牆跳鎖定；無敵幀獨立倒數；狀態幀與總幀數遞增。
+ * 1. 輸入取樣：依本幀遮罩與 state.prevInputMask 計算按下／放開邊緣與方向軸；白盒模式偵測 reset 按下即刻重置。
+ * 2. 輸入緩衝：Dead 鎖定全部輸入不寫入；其餘狀態依優先序寫入新按下邊緣（TTL = config.input.bufferFrames）。
+ * 3. 狀態機：處理 Dead 鎖定、HurtStun 到期恢復、以及基礎移動跳躍／土狼跳／蹬牆跳。
+ * 4. 移動與碰撞：處理 Dead 鎖定不動、HurtStun 擊退衰減與重力碰撞、以及基礎平台移動與純整數 AABB 碰撞。
+ * 5. Hitbox／Hurtbox 結算：依一般化傷害來源執行玩家受擊、扣血、無敵忽略、AttackInstanceID 去重、擊退與致命進 Dead。
+ * 6. 計時器：未消耗緩衝 TTL - 1、移動計時器、無敵幀獨立倒數、狀態幀遞增，以及 Dead 滿 deathResetFrames 自動重置。
  */
 export function step(
   state: SimState,
@@ -170,15 +191,31 @@ export function step(
   const currentMask = assertInputMask(inputMask, 'inputMask');
   const currentFrame = assertSafeInteger(state.frame, 'state.frame');
   const world = options?.world;
+  const damageSources = options?.damageSources;
   const hooks = options?.hooks;
 
   // 階段 1：輸入取樣
   const input = sampleInputFrame(currentMask, state.prevInputMask);
 
+  // 白盒模式：任何時候按下 reset 鍵立即重置白盒房（GDD 第 10.8 節）
+  if (world !== undefined && (input.pressed & INPUT_BITS.RESET) !== 0) {
+    const resetResult = resetWhiteboxState(state, config, world, {
+      nextFrame: assertSafeInteger(currentFrame + 1, 'state.frame'),
+      prevInputMask: input.held,
+      reason: 'reset_input',
+      transitionFrame: currentFrame,
+    });
+    return {
+      state: resetResult.state,
+      events: [resetResult.event],
+    };
+  }
+
   const working: WorkingStepState = {
+    inCombat: state.inCombat,
     rng: { ...state.rng },
     inputBuffer: { ...state.inputBuffer },
-    player: { ...state.player },
+    player: clonePlayerForStep(state.player),
     events: [],
   };
 
@@ -192,13 +229,17 @@ export function step(
     hooks?.onInputSample,
   );
 
-  // 階段 2：輸入緩衝（按下當幀寫入 TTL = config.input.bufferFrames，未減 1）
-  working.inputBuffer = writeInputBuffer(
-    working.inputBuffer,
-    input.pressed,
-    currentFrame,
-    config.input.bufferFrames,
-  );
+  // 階段 2：輸入緩衝（Dead 鎖定全部輸入不寫入；其餘狀態按下當幀寫入 TTL = config.input.bufferFrames）
+  if (working.player.state === 'Dead') {
+    working.inputBuffer = createEmptyInputBuffer();
+  } else {
+    working.inputBuffer = writeInputBuffer(
+      working.inputBuffer,
+      input.pressed,
+      currentFrame,
+      config.input.bufferFrames,
+    );
+  }
   applyStageHook(
     'input_buffer',
     currentFrame,
@@ -209,7 +250,7 @@ export function step(
     hooks?.onInputBuffer,
   );
 
-  // 階段 3：狀態機（提供 world 時執行玩家基礎移動狀態機：地面跳、土狼跳、蹬牆跳）
+  // 階段 3：狀態機（提供 world 時執行完整玩家狀態機；無 world 時亦支援 HurtStun 到期退出）
   const wasOnGround = working.player.onGround;
   let moveFlags: PlayerFrameMoveFlags = NO_PLAYER_FRAME_MOVE_FLAGS;
   if (world !== undefined) {
@@ -223,6 +264,21 @@ export function step(
     working.inputBuffer = smResult.inputBuffer;
     moveFlags = smResult.flags;
     appendEvents(working.events, smResult.events);
+  } else if (
+    working.player.state === 'HurtStun' &&
+    working.player.stateFrame >=
+      assertSafeInteger(config.damage.hurtStunFrames, 'config.damage.hurtStunFrames')
+  ) {
+    const recovered = transitionPlayerState(
+      working.player,
+      resolveBasicMoveState(working.player),
+      currentFrame,
+      'hurt_stun_end',
+    );
+    working.player = recovered.player;
+    if (recovered.event !== null) {
+      working.events.push(recovered.event);
+    }
   }
   applyStageHook(
     'state_machine',
@@ -234,7 +290,7 @@ export function step(
     hooks?.onStateMachine,
   );
 
-  // 階段 4：移動與碰撞（提供 world 時執行玩家基礎平台移動與純整數 AABB 碰撞）
+  // 階段 4：移動與碰撞（提供 world 時執行玩家基礎移動、硬直移動與 Dead 鎖定）
   if (world !== undefined) {
     const moveResult = stepPlayerMoveAndCollide(
       working.player,
@@ -258,7 +314,25 @@ export function step(
     hooks?.onMoveAndCollide,
   );
 
-  // 階段 5：Hitbox／Hurtbox 結算（骨架；後續卡片於此接入攻防判定）
+  // 階段 5：Hitbox／Hurtbox 結算（一般化玩家受擊入口，GDD 第 2.1、9.3、10.4 節）
+  let hurtAppliedThisFrame = false;
+  if (damageSources !== undefined && damageSources.length > 0) {
+    const dmgResult = resolvePlayerDamage(
+      working.player,
+      damageSources,
+      currentFrame,
+      config,
+    );
+    working.player = dmgResult.player;
+    appendEvents(working.events, dmgResult.events);
+    if (dmgResult.hit) {
+      hurtAppliedThisFrame = true;
+      if (dmgResult.fatal) {
+        // Dead 鎖定全部輸入，清除殘留緩衝
+        working.inputBuffer = createEmptyInputBuffer();
+      }
+    }
+  }
   applyStageHook(
     'hitbox_hurtbox',
     currentFrame,
@@ -279,23 +353,68 @@ export function step(
   }
 
   // 6c. 獨立無敵幀計數器（不隨狀態轉換清除，GDD 第 2.2、9.3 節）與狀態幀計數器
-  const nextInvulnFrames =
-    working.player.invulnFrames > 0 ? working.player.invulnFrames - 1 : 0;
-  const nextStateFrame = assertSafeInteger(working.player.stateFrame + 1, 'player.stateFrame');
-  working.player = {
-    ...working.player,
-    invulnFrames: nextInvulnFrames,
-    stateFrame: nextStateFrame,
-  };
+  // 若本幀階段 5 剛觸發受擊進入 HurtStun／Dead，則保留剛設定的 invulnFrames 與 stateFrame (0)，
+  // 使下一幀成為完整 20F 硬直／65F 無敵／60F 死亡自動重置倒數的第 1 幀。
+  if (!hurtAppliedThisFrame) {
+    const nextInvulnFrames =
+      working.player.invulnFrames > 0 ? working.player.invulnFrames - 1 : 0;
+    const nextStateFrame = assertSafeInteger(
+      working.player.stateFrame + 1,
+      'player.stateFrame',
+    );
+    working.player = {
+      ...working.player,
+      invulnFrames: nextInvulnFrames,
+      stateFrame: nextStateFrame,
+    };
+  }
 
   applyStageHook('timers', currentFrame, input, config, world, working, hooks?.onTimers);
+
+  // 6d. 白盒死亡自動重置：進入 Dead 滿 config.whitebox.deathResetFrames（初值 60F）後自動重置（GDD 第 10.8 節）
+  const deathResetFrames = assertSafeInteger(
+    config.whitebox.deathResetFrames,
+    'config.whitebox.deathResetFrames',
+  );
+  if (deathResetFrames < 0) {
+    throw new Error(
+      `config.whitebox.deathResetFrames 不可為負數，實際值：${deathResetFrames}`,
+    );
+  }
+  if (
+    world !== undefined &&
+    working.player.state === 'Dead' &&
+    working.player.stateFrame >= deathResetFrames
+  ) {
+    const resetResult = resetWhiteboxState(
+      {
+        ...state,
+        player: working.player,
+      },
+      config,
+      world,
+      {
+        nextFrame: assertSafeInteger(currentFrame + 1, 'state.frame'),
+        prevInputMask: input.held,
+        reason: 'death_auto_reset',
+        transitionFrame: currentFrame,
+      },
+    );
+    working.events.push(resetResult.event);
+    return {
+      state: resetResult.state,
+      events: working.events,
+    };
+  }
 
   const nextState: SimState = {
     frame: assertSafeInteger(currentFrame + 1, 'state.frame'),
     rng: { ...working.rng },
     prevInputMask: input.held,
     inputBuffer: { ...working.inputBuffer },
-    player: { ...working.player },
+    inCombat: working.inCombat,
+    spawn: { x: state.spawn.x, y: state.spawn.y },
+    player: clonePlayerForStep(working.player),
   };
 
   // 每幀整數斷言（GDD 第 10.9 節）
