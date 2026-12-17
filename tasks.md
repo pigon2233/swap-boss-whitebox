@@ -1,6 +1,6 @@
-# tasks.md｜swap-boss-whitebox 工作卡（階段 2 草案 v2，待關卡 B 簽核）
+# tasks.md｜swap-boss-whitebox 工作卡（v2，關卡 B 已通過）
 
-狀態：草案 v2（2026-12-17）。依 Claude 第 1 次計畫審查（`logs/plan-review-claude.md`）與 GDD v0.9 第 10 節重拆。關卡 B 通過前不得派工執行。
+狀態：v2，關卡 B 已於 2026-12-17 通過，階段 3 執行中。依 Claude 第 1 次計畫審查（`logs/plan-review-claude.md`）與 GDD v0.9 第 10 節重拆。關卡 B 通過前不得派工執行。
 
 ## 使用規則
 
@@ -28,7 +28,7 @@
 - 做什麼：建立 Vite + TypeScript + Vitest 專案與資料夾骨架 `src/sim/`、`src/render/`、`src/debug/`、`tests/`、`tests/fixtures/`。新增 scripts：`dev`、`build`、`test`（`vitest run`）、`typecheck`（`tsc --noEmit`）。建立單一參數檔 `config/tunables.json`，填入 `docs/gdd.md` 第 2.2、3、10 節全部初值；秒數一律先換成整數幀，速度一律換成每幀定點單位（1px = 256），並在 README 記錄換算方式。複製一份內容相同的 `tests/fixtures/golden-tunables.json` 作為黃金測試凍結設定。`.gitattributes` 規定 `*.json` 與 `tests/golden/**` 使用 `eol=lf`。`src/main.ts` 只顯示空白頁。對應第 9.1、9.4、10.9 節。
 - 驗收方式：`npm install` 後 `npm run typecheck`、`npm run build`、`npx vitest run` 全部通過；`tests/tunables.test.ts` 驗證兩個 JSON 可載入、所有數值為整數、兩者內容一致；`git check-attr eol -- config/tunables.json` 顯示 lf。
 - 依賴：無
-- 狀態：[ ] 待做
+- 狀態：[x] 完成（2026-12-17，總指揮驗收通過）
 
 ### T-02　定點整數、固定 60Hz 迴圈、世界資料、AABB 碰撞、種子 RNG 與雜湊
 - 指派：agy（Antigravity 主力）

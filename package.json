@@ -1,0 +1,19 @@
+{
+  "name": "swap-boss-whitebox",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "雙紀錄點換位・背板 Boss 白盒戰鬥房（TypeScript + Vite + Vitest，不使用遊戲引擎）",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^5.9.3",
+    "vite": "^6.4.6",
+    "vitest": "^3.2.7"
+  }
+}

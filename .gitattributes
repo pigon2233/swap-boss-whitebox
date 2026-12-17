@@ -1,0 +1,3 @@
+# JSON 與黃金測試檔不做換行轉換（GDD 第 10.9 節：設定檔雜湊需正規化 LF）。
+*.json eol=lf
+tests/golden/** eol=lf

@@ -1,0 +1,129 @@
+{
+  "meta": {
+    "fps": 60,
+    "fixedPointScale": 256,
+    "note": "所有可調參數集中於本檔（GDD 第 9.2、9.4 節）。秒數已換成整數幀（×60）；速度與距離已換成每幀定點單位（1px = 256）。換算方式見 README.md。數值狀態：初值・待白盒驗證。y 軸向下為正，向上速度為負值。"
+  },
+  "player": {
+    "hitbox": { "width": 5120, "height": 10240 },
+    "hp": 5,
+    "move": {
+      "maxRunSpeed": 1024,
+      "groundAccel": 128,
+      "groundDecel": 256,
+      "airAccel": 64,
+      "airDecel": 32,
+      "gravity": 64,
+      "maxFallSpeed": 2560,
+      "jumpVelocity": -2816,
+      "jumpCutVelocity": -1024,
+      "wallSlideMaxFallSpeed": 512,
+      "wallJumpHorizontalVelocity": 1280,
+      "wallJumpVerticalVelocity": -2560,
+      "wallJumpInputLockFrames": 8
+    }
+  },
+  "input": {
+    "bufferFrames": 6,
+    "coyoteFrames": 6
+  },
+  "melee": {
+    "comboLength": 3,
+    "startupFrames": 4,
+    "activeFrames": 5,
+    "recoveryFrames": 9,
+    "hitboxHorizontal": { "width": 17408, "height": 8192 },
+    "hitboxUp": { "width": 10240, "height": 17408 },
+    "hitboxDown": { "width": 10240, "height": 17408 },
+    "damagePerCombo": [1, 1, 2],
+    "downHitBounceVelocity": -1792
+  },
+  "dash": {
+    "iDash": {
+      "startupFrames": 1,
+      "activeFrames": 12,
+      "recoveryFrames": 2,
+      "cooldownFrames": 150,
+      "speed": 3840,
+      "invulnFrames": 12
+    },
+    "normalDash": {
+      "startupFrames": 1,
+      "activeFrames": 10,
+      "recoveryFrames": 2,
+      "cooldownFrames": 21,
+      "speed": 4096,
+      "airUses": 1
+    },
+    "endSpeedCap": 1024
+  },
+  "marker": {
+    "placeStartupFrames": 0,
+    "placeRecoveryFrames": 15,
+    "cooldownFrames": 180,
+    "maxCount": 2,
+    "usesLeft": 2
+  },
+  "swap": {
+    "teleportFrames": 4,
+    "teleportHitboxSplitFrames": 2,
+    "intervalFrames": 8,
+    "pushOutMaxDistance": 4096
+  },
+  "damage": {
+    "hurtStunFrames": 20,
+    "hitInvulnFrames": 65,
+    "knockbackHorizontalSpeed": 1536,
+    "knockbackVerticalSpeed": -1024,
+    "bossKeyMoveDamage": 2
+  },
+  "boss": {
+    "hitbox": { "width": 16384, "height": 24576 },
+    "hp": 40,
+    "openingWaitFrames": 60,
+    "scheduleWeights": [3, 3, 2, 2],
+    "moves": {
+      "floorSweep": {
+        "telegraphFrames": 48,
+        "activeFrames": 30,
+        "recoveryFrames": 12,
+        "hitboxHeight": 12288,
+        "damage": 2
+      },
+      "tripleCharge": {
+        "telegraphFrames": 36,
+        "activeFramesPerHit": 12,
+        "gapFramesBetweenHits": 8,
+        "recoveryFrames": 24,
+        "hitbox": { "width": 18432, "height": 16384 },
+        "dashSpeed": 3072,
+        "damagePerHit": 1
+      },
+      "markerEraser": {
+        "telegraphFrames": 42,
+        "activeFrames": 4,
+        "recoveryFrames": 30,
+        "radius": 51200,
+        "damage": 1
+      },
+      "trapDrop": {
+        "telegraphFrames": 36,
+        "activeFrames": 24,
+        "recoveryFrames": 24,
+        "hitbox": { "width": 20480, "height": 20480 },
+        "damage": 2
+      },
+      "ultimateRecovery": {
+        "telegraphFrames": 0,
+        "activeFrames": 0,
+        "recoveryFrames": 90,
+        "damage": 0
+      }
+    }
+  },
+  "whitebox": {
+    "chainHitWindowFrames": 180,
+    "deathResetFrames": 60,
+    "h1BatchRounds": 10
+  }
+}
