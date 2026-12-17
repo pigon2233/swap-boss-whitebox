@@ -1,6 +1,6 @@
 # AGENTS.md｜swap-boss-whitebox
 
-本檔是所有 AI 開發工具（Gemini CLI、Qwen4＋pi、Claude Code 等）在本專案工作時必須遵守的規則。規則與 `tasks.md` 衝突時，先停下回報，不要自行判斷。
+本檔是所有 AI 開發工具（agy（Antigravity 主力）、pi（雜工）、Claude Code（顧問，唯讀）等）在本專案工作時必須遵守的規則。規則與 `tasks.md` 衝突時，先停下回報，不要自行判斷。
 
 ## 派工硬規則（必守）
 
@@ -16,7 +16,7 @@
 ## 補充執行規則
 
 - 開工前先讀 `docs/brief.md`、`docs/gdd.md`、`docs/decisions.md` 與自己那張工作卡。
-- 規格唯一來源是 `docs/gdd.md`（對應 GDD v0.8，白盒前機制已凍結）。
+- 規格唯一來源是 `docs/gdd.md`（對應 GDD v0.9，白盒前機制已凍結；第 10 節補遺與前文衝突時以第 10 節為準）。
 - 白盒期間只調數值，不改規則。實作中發現規則空缺或矛盾：停下，把問題寫進 `logs/<id>.md`，由總指揮回寫企劃書後再繼續。禁止在程式裡臨時補規則。
 - `logs/<id>.md` 內容至少包含：工作卡 id、實際修改的檔案清單、每一條驗收指令與輸出摘要（通過／失敗）、未解決問題。
 - 套件只准裝在專案本地（`npm install` 到本專案 `node_modules`），不准全域安裝。

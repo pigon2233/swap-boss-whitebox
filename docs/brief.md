@@ -53,7 +53,7 @@
 | 使用者（庫洛米） | 關卡簽核、白盒實玩、調參數、H1–H3 最終判定 |
 | 總指揮（遊戲策劃） | 規格、拆工作卡、派工、驗收彙整、維護進度 |
 | Claude Code（顧問，上限 5 次） | 審計畫、審關鍵模組，不直接寫功能 |
-| Gemini CLI（主力） | 依工作卡實作核心邏輯 |
-| Qwen4＋pi（雜工） | 骨架、設定檔、腳本等低風險工作 |
+| agy（Antigravity 主力） | 依工作卡實作核心邏輯（`agy -p ... --mode accept-edits`） |
+| pi（雜工） | 骨架、設定檔、腳本、渲染與除錯介面等低風險工作（`pi -p ...`） |
 
-- 本機 `DESKTOP-JFTBB98` 於 2026-12-17 檢查：`gemini` CLI 不在 PATH，`ollama`／`qwen` 不在 PATH；`claude` 2.1.337、`pi` 1.10.0 可用。主力工具缺席時如何派工，待使用者決定。
+- 本機 `DESKTOP-JFTBB98` 於 2026-12-17 檢查：`gemini` CLI 不在 PATH，`ollama`／`qwen` 不在 PATH；`claude` 2.1.337、`pi` 1.10.0 可用。2026-12-17 使用者指定主力為 `agy`（Antigravity CLI 1.5.32，已驗證 `agy -p` 可用），雜工為 `pi`；不再使用 Gemini CLI／Qwen4。
