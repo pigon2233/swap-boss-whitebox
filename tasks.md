@@ -72,7 +72,8 @@
 
 ### T-07　白盒房間、Canvas 2D 渲染與鍵盤輸入鎖存
 - 指派：pi（雜工）
-- 輸入檔案：`src/sim/world.ts`、`src/render/canvas.ts`、`src/render/scene.ts`、`src/render/input-keyboard.ts`、`src/main.ts`、`index.html`、`config/tunables.json`、`tests/world-layout.test.ts`、`tests/input-latch.test.ts`、`logs/T-07.md`
+- 輸入檔案：`src/sim/world.ts`、`src/render/canvas.ts`、`src/render/scene.ts`、`src/render/input-keyboard.ts`、`src/main.ts`、`index.html`、`config/tunables.json`、`src/sim/config.ts`、`tests/fixtures/golden-tunables.json`、`tests/golden/`、`tests/world-layout.test.ts`、`tests/input-latch.test.ts`、`logs/T-07.md`
+- 總指揮追加（2026-12-18）：房間尺寸寫入 `config/tunables.json` 會讓 `tests/tunables.test.ts`（凍結設定一致檢查）與黃金設定雜湊失效，因此本卡可修改 `src/sim/config.ts`（新增房間設定型別與驗證），在 `tests/fixtures/golden-tunables.json` 同步加入完全相同的房間區段，並執行 `npm run golden:update` 重新產生 `tests/golden/`。只准新增房間相關欄位，不得改動既有數值；`logs/T-07.md` 須寫明黃金檔差異（預期只有設定雜湊變動）。
 - 做什麼：建立白盒房間：平地＋2 座不同高度平台（平台頂面高於地板 48px）＋1 面牆，房間尺寸寫入參數檔；鍵盤對應到輸入位元遮罩，並依第 10.6 節鎖存兩次模擬步之間曾按下的按鍵；Canvas 2D 以純色塊繪製地形與玩家；把 60Hz 累加器接入畫面更新。渲染只讀狀態，不回寫。按鍵對應：左右 A/D 或方向鍵、上 W、下 S、跳 Space/K、衝刺 Shift/L、平 A J、放點 U、換位 I、重置 R。對應第 7.1、9.1、10.6 節。
 - 驗收方式：`npm run build` 通過；`npm run dev` 開啟後可用鍵盤移動、跳躍、貼牆滑落與蹬牆跳；`tests/world-layout.test.ts` 驗證房間含 2 座平台與 1 面牆；`tests/input-latch.test.ts` 驗證兩步之間按下又放開的按鍵不會遺失；`rg` 檢查 `src/render/` 不寫入模擬狀態。
 - 依賴：T-05
