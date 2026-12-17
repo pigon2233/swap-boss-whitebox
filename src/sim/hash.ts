@@ -1,6 +1,7 @@
 // src/sim/hash.ts｜唯一狀態雜湊與設定檔雜湊模組（GDD 第 10.9 節）。
 // 狀態雜湊依固定欄位順序直接以整數序列化，不採用字串化物件的方式。
 
+import { BUFFERED_ACTION_IDS } from './buffer';
 import { canonicalizeConfig } from './config';
 import { assertSafeInteger } from './fixed';
 import { assertSimStateIntegers, PLAYER_STATE_IDS, type SimState } from './state';
@@ -13,7 +14,14 @@ const BYTE_MASK_BIGINT = 0xffn;
 const BYTE_SHIFT_BIGINT = 8n;
 const INT64_BYTE_COUNT = 8;
 const HEX_RADIX = 16;
-const HEX_DIGEST_LENGTH = 16;
+/** 64-bit 十六進位雜湊摘要固定長度（結構常數）。 */
+export const HASH_HEX_LENGTH = 16;
+const BUFFERED_ACTION_NONE_ID = 0;
+
+/** 驗證字串是否為合法的 16 位小寫十六進位雜湊摘要。 */
+export function isValidHashHex(value: unknown): value is string {
+  return typeof value === 'string' && value.length === HASH_HEX_LENGTH && /^[0-9a-f]+$/.test(value);
+}
 
 // UTF-8 編碼結構常數（純 JS 編碼，不依賴瀏覽器或 Node 執行期 API）。
 const UTF8_1BYTE_MAX = 0x7f;
@@ -95,24 +103,48 @@ class Fnv1a64Writer {
   }
 
   digestHex(): string {
-    return this.hash.toString(HEX_RADIX).padStart(HEX_DIGEST_LENGTH, '0');
+    return this.hash.toString(HEX_RADIX).padStart(HASH_HEX_LENGTH, '0');
   }
 }
 
 /**
  * 計算模擬狀態的確定性雜湊（全專案唯一實作點）。
- * 依固定欄位順序直接序列化整數與布林值，並納入 RNG 內部狀態（GDD 第 10.9 節）。
+ * 依固定欄位順序直接序列化全部 SimState 與 PlayerState 欄位（含 RNG、輸入緩衝、
+ * 牆面接觸、土狼與蹬牆鎖定計數、戰鬥狀態、出生點與已命中攻擊實例 ID 清單），
+ * 不使用物件字串化（GDD 第 10.9 節）。
  */
 export function hashSimState(state: SimState): string {
   assertSimStateIntegers(state);
 
   const writer = new Fnv1a64Writer();
+
+  // 1. 頂層幀號、RNG 狀態與輸入相關欄位（固定順序）
   writer.writeInt(state.frame, 'state.frame');
   writer.writeInt(state.rng.seed, 'state.rng.seed');
   writer.writeInt(state.rng.state, 'state.rng.state');
+  writer.writeInt(state.prevInputMask, 'state.prevInputMask');
 
+  const buf = state.inputBuffer;
+  const bufferedActionId =
+    buf.action === null ? BUFFERED_ACTION_NONE_ID : BUFFERED_ACTION_IDS[buf.action];
+  if (bufferedActionId === undefined) {
+    throw new Error(`未知的輸入緩衝動作：${String(buf.action)}`);
+  }
+  writer.writeInt(bufferedActionId, 'state.inputBuffer.action');
+  writer.writeInt(buf.ttl, 'state.inputBuffer.ttl');
+  writer.writeInt(buf.pressedFrame, 'state.inputBuffer.pressedFrame');
+
+  // 2. 戰鬥狀態與白盒出生點
+  writer.writeBool(state.inCombat);
+  writer.writeInt(state.spawn.x, 'state.spawn.x');
+  writer.writeInt(state.spawn.y, 'state.spawn.y');
+
+  // 3. 玩家核心狀態、移動接觸／計時器與已命中攻擊實例 ID 清單
   const p = state.player;
   const stateId = PLAYER_STATE_IDS[p.state];
+  if (stateId === undefined) {
+    throw new Error(`未知的玩家狀態：${String(p.state)}`);
+  }
   writer.writeInt(stateId, 'state.player.state');
   writer.writeInt(p.stateFrame, 'state.player.stateFrame');
   writer.writeInt(p.x, 'state.player.x');
@@ -125,6 +157,18 @@ export function hashSimState(state: SimState): string {
   writer.writeInt(p.hp, 'state.player.hp');
   writer.writeInt(p.invulnFrames, 'state.player.invulnFrames');
   writer.writeBool(p.onGround);
+  writer.writeBool(p.onWallLeft);
+  writer.writeBool(p.onWallRight);
+  writer.writeInt(p.coyoteFrames, 'state.player.coyoteFrames');
+  writer.writeBool(p.jumpCutApplied);
+  writer.writeInt(p.wallJumpLockFrames, 'state.player.wallJumpLockFrames');
+  writer.writeInt(p.wallJumpLockDir, 'state.player.wallJumpLockDir');
+
+  // 變動長度陣列先寫入長度再逐元素寫入，防止與後續欄位發生邊界碰撞
+  writer.writeInt(p.hitAttackInstanceIds.length, 'state.player.hitAttackInstanceIds.length');
+  for (let i = 0; i < p.hitAttackInstanceIds.length; i++) {
+    writer.writeInt(p.hitAttackInstanceIds[i], `state.player.hitAttackInstanceIds[${i}]`);
+  }
 
   return writer.digestHex();
 }

@@ -1,0 +1,27 @@
+{
+  "scenarioId": "tunables-midrun",
+  "description": "錄製期間於第 30 幀套用調參事件（調整跑速、加速度、跳躍初速與重力），驗證重播在精確幀號套用新設定",
+  "seed": 202603,
+  "spawnPx": { "x": 200, "y": 510 },
+  "segments": [
+    { "frames": 10, "keys": ["right"] },
+    { "frames": 6, "keys": ["right", "jump"] },
+    { "frames": 14, "keys": ["right"] },
+    { "frames": 12, "keys": ["right"] },
+    { "frames": 8, "keys": ["right", "jump"] },
+    { "frames": 16, "keys": ["left"] },
+    { "frames": 14, "keys": [] }
+  ],
+  "scheduledHits": [],
+  "tunablePatches": [
+    {
+      "frame": 30,
+      "playerMove": {
+        "maxRunSpeed": 1536,
+        "groundAccel": 256,
+        "jumpVelocity": -2048,
+        "gravity": 96
+      }
+    }
+  ]
+}

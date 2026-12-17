@@ -1,0 +1,24 @@
+{
+  "scenarioId": "damage-and-reset",
+  "description": "玩家受擊硬直 20F、65F 無敵忽略、同 AttackInstanceID 去重、Dead 後 60F 自動重置與手動 RESET 立即重置",
+  "seed": 202602,
+  "spawnPx": { "x": 300, "y": 510 },
+  "segments": [
+    { "frames": 10, "keys": ["right"] },
+    { "frames": 18, "keys": ["right"] },
+    { "frames": 1, "keys": ["right", "jump"] },
+    { "frames": 11, "keys": ["right"] },
+    { "frames": 40, "keys": ["left"] },
+    { "frames": 62, "keys": ["right"] },
+    { "frames": 10, "keys": ["right"] },
+    { "frames": 1, "keys": ["reset"] },
+    { "frames": 12, "keys": [] }
+  ],
+  "scheduledHits": [
+    { "frame": 10, "damage": 2, "attackInstanceId": 1001, "sourceOffsetXPx": 40 },
+    { "frame": 15, "damage": 2, "attackInstanceId": 1002, "sourceOffsetXPx": 40 },
+    { "frame": 40, "damage": 2, "attackInstanceId": 1001, "sourceOffsetXPx": -40 },
+    { "frame": 80, "damage": 5, "attackInstanceId": 1003, "sourceOffsetXPx": -40 }
+  ],
+  "tunablePatches": []
+}

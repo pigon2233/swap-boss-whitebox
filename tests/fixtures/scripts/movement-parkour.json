@@ -1,0 +1,20 @@
+{
+  "scenarioId": "movement-parkour",
+  "description": "基礎移動、滿跳與可變跳躍截斷、貼牆滑落、蹬牆跳（含 8F 輸入鎖定）與著地停住",
+  "seed": 202601,
+  "spawnPx": { "x": 540, "y": 510 },
+  "segments": [
+    { "frames": 14, "keys": ["right"] },
+    { "frames": 10, "keys": ["right", "jump"] },
+    { "frames": 24, "keys": ["right"] },
+    { "frames": 20, "keys": ["right"] },
+    { "frames": 1, "keys": ["right", "jump"] },
+    { "frames": 12, "keys": ["right"] },
+    { "frames": 24, "keys": ["left"] },
+    { "frames": 20, "keys": [] },
+    { "frames": 1, "keys": ["jump"] },
+    { "frames": 14, "keys": [] }
+  ],
+  "scheduledHits": [],
+  "tunablePatches": []
+}
