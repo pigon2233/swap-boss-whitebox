@@ -1,7 +1,13 @@
-// src/sim/state.ts｜模擬狀態型別骨架與每幀整數斷言入口（GDD 第 2.1、9.2、10.9 節）。
+// src/sim/state.ts｜模擬狀態型別骨架與每幀整數斷言入口（GDD 第 2.1、9.2、10.6、10.9 節）。
 
+import {
+  assertInputBufferState,
+  createEmptyInputBuffer,
+  type InputBufferState,
+} from './buffer';
 import type { TunablesConfig } from './config';
 import { assertAllIntegers, assertSafeInteger } from './fixed';
+import { assertInputMask, INPUT_MASK_NONE, type InputMask } from './input';
 import { createRngState, type RngState } from './rng';
 
 /** 玩家主狀態列舉（對應 GDD 第 2.1 節互斥狀態表）。 */
@@ -50,10 +56,12 @@ export interface PlayerState {
   readonly onGround: boolean;
 }
 
-/** 頂層模擬狀態骨架（RNG 內部狀態置於模擬狀態內並納入雜湊）。 */
+/** 頂層模擬狀態骨架（RNG 內部狀態、上一幀輸入遮罩與單格輸入緩衝皆置於模擬狀態內）。 */
 export interface SimState {
   readonly frame: number;
   readonly rng: RngState;
+  readonly prevInputMask: InputMask;
+  readonly inputBuffer: InputBufferState;
   readonly player: PlayerState;
 }
 
@@ -80,6 +88,8 @@ export function createInitialSimState(
   const state: SimState = {
     frame: 0,
     rng: createRngState(seed),
+    prevInputMask: INPUT_MASK_NONE,
+    inputBuffer: createEmptyInputBuffer(),
     player: {
       state: 'Idle',
       stateFrame: 0,
@@ -101,8 +111,11 @@ export function createInitialSimState(
 }
 
 /**
- * 驗證模擬狀態中所有數值欄位皆為安全整數（GDD 第 10.9 節每幀整數斷言）。
+ * 驗證模擬狀態中所有數值欄位皆為安全整數（GDD 第 10.9 節每幀整數斷言），
+ * 並驗證上一幀輸入遮罩與單格輸入緩衝之語意合法性。
  */
 export function assertSimStateIntegers(state: SimState): void {
   assertAllIntegers(state, 'SimState');
+  assertInputMask(state.prevInputMask, 'SimState.prevInputMask');
+  assertInputBufferState(state.inputBuffer);
 }
