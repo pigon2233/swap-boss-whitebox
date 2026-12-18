@@ -1,6 +1,6 @@
 // src/main.ts｜T-07 白盒入口：參數檔載入、模擬狀態與世界建立、固定 60Hz 迴圈、Canvas 2D 渲染與鍵盤輸入鎖存。
 // 模擬層（src/sim/）為純函式；渲染層（src/render/）只讀狀態、不回寫；本檔只做組裝與 DOM 橋接。
-// 真實時間差以整數毫秒餵給累加器（requestAnimationFrame 時間戳先取整為整數微秒，再整除為毫秒）。
+// 真實時間差直接以整數微秒餵給累加器（requestAnimationFrame 時間戳取整為整數微秒），避免亞毫秒截斷流失。
 
 import tunablesRaw from '../config/tunables.json?raw';
 import { createSceneRenderer, type SceneRenderer } from './render/scene';
@@ -13,9 +13,9 @@ import {
   type KeyboardLatchState,
 } from './render/input-keyboard';
 import { parseTunablesJson, type TunablesConfig } from './sim/config';
-import { assertSafeInteger, divFloor, pxToFixed } from './sim/fixed';
+import { assertSafeInteger, pxToFixed } from './sim/fixed';
 import {
-  advanceLoopMilliseconds,
+  advanceLoopMicroseconds,
   createLoopState,
   type LoopState,
 } from './sim/loop';
@@ -53,7 +53,7 @@ function createSimulation(config: TunablesConfig, world: WorldData): SimState {
 }
 
 /**
- * 單次畫面推進：以整數毫秒餵累加器，執行本畫面應有的固定模擬步。
+ * 單次畫面推進：以整數微秒餵累加器，執行本畫面應有的固定模擬步。
  * 輸入鎖存消費規則（GDD 10.6 與 T-07 驗收條件）：
  * - 每跑一個 step 都從鎖存器消費一次輸入：第 1 步拿到 heldMask | latchedMask 並清掉 latchedMask；
  *   同畫面若補跑第 2 步則只拿到 heldMask，不會重複觸發已放開的點按。
@@ -64,12 +64,12 @@ function createSimulation(config: TunablesConfig, world: WorldData): SimState {
 function advanceOneFrame(
   state: SimState,
   loop: LoopState,
-  deltaMs: number,
+  deltaUs: number,
   config: TunablesConfig,
   world: WorldData,
   latch: KeyboardLatchState,
 ): { state: SimState; loop: LoopState; latch: KeyboardLatchState } {
-  const advance = advanceLoopMilliseconds(loop, deltaMs);
+  const advance = advanceLoopMicroseconds(loop, deltaUs);
 
   let current = state;
   let currentLatch = latch;
@@ -105,17 +105,18 @@ export function startGame(): void {
     latch = handleKeyUp(latch, event);
   });
 
-  // requestAnimationFrame 迴圈：時間差取整為整數微秒 → 整除為整數毫秒 → 累加器 → 固定步 → 渲染。
+  // requestAnimationFrame 迴圈：時間差取整為整數微秒 → 累加器（不經毫秒截斷）→ 固定步 → 渲染。
   let lastTimestampUs: number | null = null;
 
   const tick = (timestamp: number): void => {
     const safeTimestampUs = assertSafeInteger(Math.round(timestamp * 1000), 'timestampUs');
     if (lastTimestampUs !== null) {
-      const deltaUs = assertSafeInteger(safeTimestampUs - lastTimestampUs, 'deltaUs');
+      const rawDeltaUs = assertSafeInteger(safeTimestampUs - lastTimestampUs, 'deltaUs');
+      const deltaUs = rawDeltaUs < 0 ? 0 : rawDeltaUs;
       const advanced = advanceOneFrame(
         state,
         loop,
-        divFloor(deltaUs, 1000),
+        deltaUs,
         config,
         world,
         latch,

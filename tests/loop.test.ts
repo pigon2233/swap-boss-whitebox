@@ -76,6 +76,64 @@ describe('固定 60Hz 整數累加器', () => {
     expect(loop30.accumulatorTicks).toBe(0);
   });
 
+  it('以微秒精度模擬 60Hz 與 144Hz 螢幕 1 秒皆精準推進 60 步且正確保留跨幀餘數（T-11E）', () => {
+    // 60Hz：60 幀總計 1_000_000 µs（40 幀 16667µs + 20 幀 16666µs = 1_000_000 µs）
+    let loop60 = createLoopState(FPS);
+    let totalUs60 = 0;
+    const remainders60: number[] = [];
+    for (let i = 0; i < 60; i++) {
+      const dtUs = i % 3 === 2 ? 16666 : 16667;
+      totalUs60 += dtUs;
+      const res = advanceLoopMicroseconds(loop60, dtUs);
+      expect(res.clamped).toBe(false);
+      expect(res.stepsToRun).toBe(1);
+      loop60 = res.loop;
+      remainders60.push(loop60.accumulatorTicks);
+    }
+
+    expect(totalUs60).toBe(1_000_000);
+    // 驗證 60Hz 每 3 幀週期的亞毫秒餘數精準保留於 accumulatorTicks：20 → 40 → 0
+    expect(remainders60.slice(0, 6)).toEqual([20, 40, 0, 20, 40, 0]);
+    expect(loop60.totalStepsExecuted).toBe(60);
+    expect(loop60.accumulatorTicks).toBe(0);
+
+    // 144Hz：144 幀總計 1_000_000 µs（80 幀 6944µs + 64 幀 6945µs = 1_000_000 µs）
+    let loop144 = createLoopState(FPS);
+    let totalUs144 = 0;
+    let nonZeroRemainderFrames144 = 0;
+    let zeroStepFrames144 = 0;
+    const firstFiveTicks144: number[] = [];
+    for (let i = 0; i < 144; i++) {
+      const prevUs = Math.floor((i * 1_000_000) / 144);
+      const currUs = Math.floor(((i + 1) * 1_000_000) / 144);
+      const dtUs = currUs - prevUs;
+      expect(dtUs === 6944 || dtUs === 6945).toBe(true);
+      totalUs144 += dtUs;
+
+      const res = advanceLoopMicroseconds(loop144, dtUs);
+      expect(res.clamped).toBe(false);
+      expect(res.stepsToRun).toBeLessThanOrEqual(1);
+      if (res.stepsToRun === 0) {
+        zeroStepFrames144 += 1;
+      }
+      loop144 = res.loop;
+      if (loop144.accumulatorTicks > 0) {
+        nonZeroRemainderFrames144 += 1;
+      }
+      if (i < 5) {
+        firstFiveTicks144.push(loop144.accumulatorTicks);
+      }
+    }
+
+    expect(totalUs144).toBe(1_000_000);
+    // 144Hz 畫面間隔為 6944/6945 µs：前 2 幀不滿 1 步（餘數 416640 → 833280），第 3 幀推進 1 步並保留 249980
+    expect(firstFiveTicks144).toEqual([416_640, 833_280, 249_980, 666_620, 83_320]);
+    expect(zeroStepFrames144).toBe(84);
+    expect(nonZeroRemainderFrames144).toBeGreaterThan(100);
+    expect(loop144.totalStepsExecuted).toBe(60);
+    expect(loop144.accumulatorTicks).toBe(0);
+  });
+
   it('單畫面掉幀超載時最多補 5 步且不引起後續畫面連環補幀', () => {
     let loop = createLoopState(FPS);
 

@@ -124,6 +124,29 @@
 - 依賴：T-11C
 - 狀態：- [x] 完成
 
+### T-11E　主迴圈精準 60Hz／144Hz 步頻修正與無用渲染碼清理
+- 指派：agy（Antigravity 主力）
+- 允許檔案：`src/main.ts`、`src/sim/loop.ts`（僅必要時，嚴禁浮點數）、`src/render/canvas.ts`（若安全且無引用則清理舊 `renderScene`）、`tests/loop.test.ts`、`tasks.md`、`logs/T-11E.md`
+- 做什麼：
+  1. 修正 `src/main.ts` 跨幀時間累加截斷（目前將 `deltaUs` 以 `divFloor(deltaUs, 1000)` 截斷成整數毫秒再餵 `advanceLoopMilliseconds`，導致 60Hz 實跑約 57.6 步/秒、144Hz 掉到約 51.8 步/秒）；改為直接以整數微秒 `deltaUs` 餵入 `advanceLoopMicroseconds`（並確保單調非負），讓 60Hz 與 144Hz 螢幕 1 秒內皆精準推進 60 步（不動 `src/sim/` 純整數確定性硬規則）。
+  2. 於 `tests/loop.test.ts` 補上 60Hz（16667/16666 µs 交錯模擬 1 秒 60 幀）與 144Hz（6944/6945 µs 交錯模擬 1 秒 144 幀）精準推進 60 步的單元測試。
+  3. 檢查 `src/render/canvas.ts` 未被任何檔案引用的舊 `renderScene()`，若確認零引用且不影響 `tests/` 則安全清理。
+- 驗收方式：`npm run typecheck && npm run test && npm run build` 100% 通過；`src/sim/` 禁用 API 與浮點字面值掃描為 0。
+- 依賴：T-11D
+- 狀態：- [x] 完成
+
+### T-11F　雙紀錄點方向選點修正與即時換位目標預覽
+- 指派：agy（Antigravity 主力）
+- 允許檔案：`src/sim/swap.ts`、`src/sim/player.ts`（若需要）、`src/render/scene.ts`、`src/render/feedback.ts`（若需要）、`src/main.ts`、`tests/swap-core.test.ts`、`tests/render-scene.test.ts`、`tasks.md`、`logs/T-11F.md`
+- 做什麼：
+  1. 修正 `src/sim/swap.ts` 的雙紀錄點方向選點邏輯：原實作限制 45° 錐角且錐內只取最近點、錐外退回最新點，導致兩點同側或偏軸（如高台與地面點）時玩家按任何方向都選不到另一顆點。改為：只要玩家有按任何方向輸入（WASD／方向鍵 8 向向量 `D`），就對場上所有紀錄點以純整數 BigInt 比較 `cos(θ) = (D·M)/(|D|·|M|)`（正點積 > 零點積 > 負點積；同號時以 `dot_A² × |M_B|²` vs `dot_B² × |M_A|²` 交叉相乘比較，絕不使用浮點數與三角函式），選出最符合指向的點（同角度取較近、同距離取較新）；無方向輸入時才選最新點。
+  2. 匯出純函式 `selectSwapTargetMarkerFromMask(state, inputMask)` 供渲染層唯讀查詢，並在 `src/main.ts` 將當前 `heldMask` 傳入 `renderer.draw(state, world, heldMask)`（可選參數預設 0，維持既有介面相容）。
+  3. 於 `src/render/scene.ts` 繪製「即時換位目標預覽」：場上有紀錄點時，對目前會被選中的目標點繪製明顯的高亮目標對焦框、編號／目標標記，並從玩家中心往目標點繪製細虛線指引；按住方向鍵切換目標時高亮立即切換，嚴禁回寫模擬狀態與使用 `Math.random`。
+  4. 補齊 `tests/swap-core.test.ts`（涵蓋左右兩側、同側一地一高台、上下高台、斜向輸入、站在其中一點上往另一點按方向、無方向輸入等案例）與 `tests/render-scene.test.ts`（驗證目標預覽正確繪製且不回寫狀態）。
+- 驗收方式：`npm run typecheck && npm run test && npm run build` 100% 通過；`src/sim/` 禁用 API 與浮點字面值掃描為 0；`src/render/` 零 `Math.random`。
+- 依賴：T-11E
+- 狀態：[ ] 待做
+
 ---
 
 ## M2｜五招木樁 Boss、除錯工具、H1–H3 遙測
