@@ -284,6 +284,8 @@ export function startMeleeAttack(
  * - 下劈（direction === 'down'）命中目標時觸發回彈（vy = config.melee.downHitBounceVelocity）
  *   並重置空中一般衝刺次數（airNormalDashUsesLeft = config.dash.normalDash.airUses），
  *   同一攻擊實例至多觸發一次回彈（GDD 第 8、10.2 節）。
+ * - 回彈不是跳躍：同時標記 jumpCutApplied = true，之後放開先前按住的跳鍵不得截斷回彈速度
+ *   （著地、蹬牆跳等新起跳會照常重置該旗標；T-11D）。
  */
 export function resolvePlayerMeleeHits(
   player: PlayerState,
@@ -309,6 +311,7 @@ export function resolvePlayerMeleeHits(
 
   let nextVy = assertSafeInteger(player.vy, 'player.vy');
   let nextOnGround = player.onGround;
+  let nextJumpCutApplied = player.jumpCutApplied;
   let nextDownBounceApplied = player.melee.downBounceApplied;
   let nextAirNormalDashUsesLeft = player.dash.airNormalDashUsesLeft;
   const nextHitTargetIds: number[] = [...player.melee.hitTargetIds];
@@ -329,6 +332,7 @@ export function resolvePlayerMeleeHits(
           'config.melee.downHitBounceVelocity',
         );
         nextOnGround = false;
+        nextJumpCutApplied = true;
         nextAirNormalDashUsesLeft = assertSafeInteger(
           config.dash.normalDash.airUses,
           'config.dash.normalDash.airUses',
@@ -355,6 +359,7 @@ export function resolvePlayerMeleeHits(
       hitAttackInstanceIds: [...player.hitAttackInstanceIds],
       vy: nextVy,
       onGround: nextOnGround,
+      jumpCutApplied: nextJumpCutApplied,
       melee: {
         ...player.melee,
         downBounceApplied: nextDownBounceApplied,

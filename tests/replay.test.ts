@@ -345,6 +345,7 @@ type ExactKeyMap<T> = { readonly [K in keyof T]-?: true };
 const EXPECTED_SIM_STATE_KEYS: ExactKeyMap<SimState> = {
   frame: true,
   hitstopFrames: true,
+  hitstopJumpReleased: true,
   rng: true,
   prevInputMask: true,
   inputBuffer: true,
@@ -573,6 +574,7 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
   const FIELD_MUTATIONS: Readonly<Record<string, (base: SimState) => SimState>> = {
     frame: (b) => ({ ...b, frame: b.frame + 1 }),
     hitstopFrames: (b) => ({ ...b, hitstopFrames: b.hitstopFrames + 1 }),
+    hitstopJumpReleased: (b) => ({ ...b, hitstopJumpReleased: !b.hitstopJumpReleased }),
     'rng.seed': (b) => ({ ...b, rng: { ...b.rng, seed: b.rng.seed + 1 } }),
     'rng.state': (b) => ({ ...b, rng: nextRng(b.rng).rng }),
     prevInputMask: (b) => ({ ...b, prevInputMask: INPUT_BITS.LEFT }),

@@ -721,8 +721,9 @@ export function drawSwapFocusFrame(
   const activeRect = isTargetPhase ? targetRect : originRect;
   const stateFrame = state.player.stateFrame;
 
-  // F1(0) -> pad 14, F2(1) -> pad 6；F3(2) -> pad 12, F4(3+) -> pad 4
-  const pad = isTargetPhase ? (stateFrame <= 2 ? 12 : 4) : stateFrame === 0 ? 14 : 6;
+  // step 於幀末已遞增 stateFrame，故渲染看到的值即為傳送第幾幀（F1 = 1 … F4 = 4）：
+  // F1 -> pad 14, F2 -> pad 6；F3 -> pad 12, F4 -> pad 4
+  const pad = isTargetPhase ? (stateFrame <= 3 ? 12 : 4) : stateFrame <= 1 ? 14 : 6;
   const armLength = Math.max(6, Math.round(Math.min(activeRect.width, activeRect.height) * 0.35));
 
   const primaryStroke = isTargetPhase

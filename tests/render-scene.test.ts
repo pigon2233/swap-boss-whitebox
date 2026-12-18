@@ -649,3 +649,133 @@ describe('T-11C 原創換位向視覺回饋（定向拉扯微震、換位空間�
     ).not.toThrow();
   });
 });
+
+
+describe('T-11D 白盒重置（R）與對焦框收縮回歸', () => {
+  /** 放點 → 向右跑開 → 發動換位至第 3 幀，留下殘影、光束與微震。 */
+  function buildMidSwapRenderer() {
+    const { config, world, state: initial } = buildInitial(pxToFixed(420));
+    const bundle = createFakeCanvas();
+    const renderer = createSceneRenderer(bundle.canvas, CANVAS_WIDTH, CANVAS_HEIGHT, { config });
+    let state = initial;
+    const advance = (mask: number): void => {
+      state = step(state, mask, config, { world }).state;
+      renderer.draw(state, world);
+    };
+    renderer.draw(state, world);
+    advance(INPUT_BITS.PLACE_MARKER);
+    for (let i = 0; i < config.marker.placeRecoveryFrames + 60; i++) advance(INPUT_BITS.RIGHT);
+    return { config, world, bundle, renderer, initial, advance, getState: () => state };
+  }
+
+  it('換位中與換位後任一幀按 R：殘影、光束、微震立即清空，鏡頭直接對齊出生點', () => {
+    for (let swapFrames = 1; swapFrames <= 7; swapFrames++) {
+      const t = buildMidSwapRenderer();
+      t.advance(INPUT_BITS.SWAP);
+      for (let i = 1; i < swapFrames; i++) t.advance(INPUT_MASK_NONE);
+      expect(t.renderer.getVisualSnapshot().activeFoldBeams).toBe(1);
+
+      t.advance(INPUT_BITS.RESET);
+      const snap = t.renderer.getVisualSnapshot();
+      expect(snap.activePeelAfterimages).toBe(0);
+      expect(snap.activeFoldBeams).toBe(0);
+      expect(Math.hypot(snap.kickOffsetX, snap.kickOffsetY)).toBe(0);
+
+      const fresh = createSceneRenderer(
+        createFakeCanvas().canvas,
+        CANVAS_WIDTH,
+        CANVAS_HEIGHT,
+        { config: t.config },
+      );
+      fresh.draw(t.getState(), t.world);
+      expect(snap.viewport).toEqual(fresh.getVisualSnapshot().viewport);
+    }
+  });
+
+  it('同一畫面補跑多步、R 已放開時仍能辨識重置並清空換位殘留', () => {
+    const t = buildMidSwapRenderer();
+    t.advance(INPUT_BITS.SWAP);
+    let s = step(t.getState(), INPUT_BITS.RESET, t.config, { world: t.world }).state;
+    s = step(s, INPUT_MASK_NONE, t.config, { world: t.world }).state;
+    t.renderer.draw(s, t.world);
+    const snap = t.renderer.getVisualSnapshot();
+    expect(snap.activePeelAfterimages).toBe(0);
+    expect(snap.activeFoldBeams).toBe(0);
+  });
+
+  it('重置後 AttackInstanceID 回到 1，第一刀仍觸發揮刀微震；按住 R 不會反覆重置鏡頭', () => {
+    const { config, world, state: initial } = buildInitial(pxToFixed(500));
+    const renderer = createSceneRenderer(createFakeCanvas().canvas, CANVAS_WIDTH, CANVAS_HEIGHT, {
+      config,
+    });
+    let state = initial;
+    const advance = (mask: number): void => {
+      state = step(state, mask, config, { world }).state;
+      renderer.draw(state, world);
+    };
+    const swingAndGetKick = (held: number): number => {
+      let peak = 0;
+      for (let f = 0; f <= config.melee.startupFrames; f++) {
+        advance(f === 0 ? held | INPUT_BITS.ATTACK : held);
+        peak = Math.max(peak, renderer.getVisualSnapshot().kickOffsetX);
+      }
+      return peak;
+    };
+    renderer.draw(state, world);
+    expect(swingAndGetKick(INPUT_MASK_NONE)).toBeCloseTo(KICK_AMPLITUDE_PX.melee, 5);
+    for (let f = 0; f < 20; f++) advance(INPUT_MASK_NONE);
+
+    advance(INPUT_BITS.RESET);
+    expect(swingAndGetKick(INPUT_BITS.RESET)).toBeCloseTo(KICK_AMPLITUDE_PX.melee, 5);
+  });
+
+  it('死亡自動重置：鏡頭對齊出生點且受擊微震不殘留', () => {
+    const { config, world, state: initial } = buildInitial(pxToFixed(420));
+    const renderer = createSceneRenderer(createFakeCanvas().canvas, CANVAS_WIDTH, CANVAS_HEIGHT, {
+      config,
+    });
+    let state = initial;
+    for (let f = 0; f < 60; f++) {
+      state = step(state, INPUT_BITS.RIGHT, config, { world }).state;
+      renderer.draw(state, world);
+    }
+    const centerBefore = renderer.getVisualSnapshot().viewport!.centerX;
+    const lethal = createFakeHitOnPlayer(state.player, {
+      damage: config.player.hp,
+      attackInstanceId: 77,
+    });
+    state = step(state, INPUT_MASK_NONE, config, { world, damageSources: [lethal] }).state;
+    renderer.draw(state, world);
+    expect(state.player.state).toBe('Dead');
+    while (state.player.state === 'Dead') {
+      state = step(state, INPUT_MASK_NONE, config, { world }).state;
+      renderer.draw(state, world);
+    }
+    const snap = renderer.getVisualSnapshot();
+    expect(snap.viewport!.centerX).toBeLessThan(centerBefore);
+    expect(snap.viewport!.centerX).toBeCloseTo(
+      (initial.player.x + initial.player.width / 2) / 256,
+      5,
+    );
+    expect(snap.kickOffsetX).toBe(0);
+  });
+
+  it('4F 對焦框確實逐幀收縮：F1 > F2（原位）、F3 > F4（目標點）', () => {
+    const t = buildMidSwapRenderer();
+    const widths: number[] = [];
+    for (let f = 1; f <= t.config.swap.teleportFrames; f++) {
+      t.bundle.clearCalls();
+      t.advance(f === 1 ? INPUT_BITS.SWAP : INPUT_MASK_NONE);
+      const stroke = t.getState().player.swap.movedToTarget
+        ? FEEDBACK_VISUAL_COLORS.focusTargetStroke
+        : FEEDBACK_VISUAL_COLORS.focusOriginStroke;
+      const frames = t.bundle.rectCalls.filter(
+        (c) => c.op === 'strokeRect' && c.strokeStyle === stroke,
+      );
+      expect(frames).toHaveLength(1);
+      widths.push(frames[0].w);
+    }
+    expect(widths[0]).toBeGreaterThan(widths[1]);
+    expect(widths[2]).toBeGreaterThan(widths[3]);
+  });
+});

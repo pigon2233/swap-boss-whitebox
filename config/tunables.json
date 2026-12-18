@@ -55,7 +55,7 @@
       "speed": 4096,
       "airUses": 1
     },
-    "endSpeedCap": 1024
+    "endSpeedCap": 1408
   },
   "marker": {
     "placeStartupFrames": 0,

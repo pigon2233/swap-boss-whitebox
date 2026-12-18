@@ -21,6 +21,7 @@ import {
   type ScreenRect,
 } from './camera';
 import { getCanvasContext } from './canvas';
+import { createResetDetector } from './reset-detector';
 import {
   computeCurrentKickOffset,
   createVisualFeedbackState,
@@ -742,6 +743,7 @@ export function createSceneRenderer(
   // 純視覺閉包狀態（絕不寫入 SimState／PlayerState／WorldData）
   const cameraState = createFollowCameraState();
   const feedbackState = createVisualFeedbackState();
+  const resetDetector = createResetDetector();
   let lastViewport: CameraViewport | null = null;
 
   return {
@@ -751,6 +753,11 @@ export function createSceneRenderer(
     height: canvasHeight,
 
     draw(state: SimState, world: WorldData): void {
+      // 白盒重置後幀號仍遞增，須另行辨識；重新初始化鏡頭與回饋以免殘留舊位置的視覺
+      if (resetDetector.observe(state)) {
+        cameraState.initialized = false;
+        feedbackState.initialized = false;
+      }
       const kick = updateVisualFeedback(feedbackState, state);
       const viewport = updateFollowCamera(
         cameraState,

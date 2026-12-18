@@ -588,6 +588,33 @@ export function stepPlayerStateMachine(
         }
       }
 
+      // 同理，衝刺優先於預約連段；否則會被鎖進下一段起手／判定中 6F，緩衝剛好過期而吃鍵（T-11D）
+      if (currentPlayer.melee.comboQueued && hasBufferedAction(currentBuffer, 'dash')) {
+        const dashed = tryStartDash(
+          currentPlayer,
+          inCombat,
+          input.moveX,
+          frame,
+          'dash_cancel_melee',
+          config,
+        );
+        if (dashed !== null) {
+          const consumed = consumeInputBuffer(currentBuffer, 'dash');
+          if (dashed.event !== null) {
+            events.push(dashed.event);
+          }
+          return {
+            player: dashed.player,
+            inputBuffer: consumed.buffer,
+            nextAttackInstanceId: currentNextAttackId,
+            markers: currentMarkers,
+            nextMarkerId: currentNextMarkerId,
+            events,
+            flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+          };
+        }
+      }
+
       // 第 1、2 段後搖結束且已預約連段 → 立即接下一段
       if (currentPlayer.melee.comboQueued && currentPlayer.melee.comboStep < comboLength) {
         const effectiveMoveX = getEffectiveMoveX(currentPlayer, input.moveX);

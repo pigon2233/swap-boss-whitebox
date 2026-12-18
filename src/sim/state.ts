@@ -240,6 +240,8 @@ export interface SimState {
   readonly frame: number;
   /** 剩餘 Hitstop 頓幀計數（0 代表正常活動幀；> 0 時凍結物理與計時，僅照常寫入輸入緩衝）。 */
   readonly hitstopFrames: number;
+  /** 頓幀期間是否曾放開跳鍵（頓幀後第 1 個活動幀補送放開邊緣供可變跳高截斷，隨即清除；T-11D）。 */
+  readonly hitstopJumpReleased: boolean;
   readonly rng: RngState;
   readonly prevInputMask: InputMask;
   readonly inputBuffer: InputBufferState;
@@ -352,6 +354,7 @@ export function createInitialSimState(
   const state: SimState = {
     frame: 0,
     hitstopFrames: 0,
+    hitstopJumpReleased: false,
     rng: createRngState(seed),
     prevInputMask: INPUT_MASK_NONE,
     inputBuffer: createEmptyInputBuffer(),
@@ -399,6 +402,7 @@ export function resetWhiteboxState(
   const nextState: SimState = {
     frame: nextFrame,
     hitstopFrames: 0,
+    hitstopJumpReleased: false,
     rng: createRngState(state.rng.seed),
     prevInputMask,
     inputBuffer: createEmptyInputBuffer(),
@@ -437,6 +441,11 @@ export function assertSimStateIntegers(state: SimState): void {
   }
   if (state.hitstopFrames < 0) {
     throw new Error(`state.hitstopFrames 不可為負數，實際值：${state.hitstopFrames}`);
+  }
+  if (typeof state.hitstopJumpReleased !== 'boolean') {
+    throw new Error(
+      `state.hitstopJumpReleased 必須為布林值，實際型別：${typeof state.hitstopJumpReleased}`,
+    );
   }
   if (typeof state.inCombat !== 'boolean') {
     throw new Error(`state.inCombat 必須為布林值，實際型別：${typeof state.inCombat}`);

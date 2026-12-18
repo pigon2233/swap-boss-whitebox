@@ -122,7 +122,7 @@
   2. 修正抓到的真實缺陷並補齊回歸測試；更新 `docs/gdd.md`（v0.11）、`docs/decisions.md`、`logs/T-11D.md`，並將 T-11B／T-11C／T-11D 狀態勾選完成。
 - 驗收方式：`npm run typecheck && npm run test && npm run build` 100% 通過；純模擬與渲染分離掃描全為 0。
 - 依賴：T-11C
-- 狀態：- [ ] 待做
+- 狀態：- [x] 完成
 
 ---
 

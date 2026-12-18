@@ -256,7 +256,13 @@ export function step(
   }
 
   // 階段 1：輸入取樣
-  const input = sampleInputFrame(currentMask, state.prevInputMask);
+  // 頓幀期間放開跳鍵的邊緣無法當場套用可變跳高截斷（物理凍結），
+  // 因此記錄於 hitstopJumpReleased，於頓幀後第 1 個活動幀補送一次放開邊緣（T-11D）。
+  const sampledInput = sampleInputFrame(currentMask, state.prevInputMask);
+  const input: InputFrame =
+    state.hitstopFrames === 0 && state.hitstopJumpReleased
+      ? { ...sampledInput, released: sampledInput.released | INPUT_BITS.JUMP }
+      : sampledInput;
 
   // 白盒模式：任何時候按下 reset 鍵立即重置白盒房（GDD 第 10.8 節）
   if (world !== undefined && (input.pressed & INPUT_BITS.RESET) !== 0) {
@@ -324,6 +330,8 @@ export function step(
     const frozenNextState: SimState = {
       frame: assertSafeInteger(currentFrame + 1, 'state.frame'),
       hitstopFrames: assertSafeInteger(state.hitstopFrames - 1, 'state.hitstopFrames'),
+      hitstopJumpReleased:
+        state.hitstopJumpReleased || (input.released & INPUT_BITS.JUMP) !== 0,
       rng: { ...working.rng },
       prevInputMask: input.held,
       inputBuffer: { ...working.inputBuffer },
@@ -618,6 +626,7 @@ export function step(
   const nextState: SimState = {
     frame: assertSafeInteger(currentFrame + 1, 'state.frame'),
     hitstopFrames: assertSafeInteger(working.hitstopFrames, 'state.hitstopFrames'),
+    hitstopJumpReleased: false,
     rng: { ...working.rng },
     prevInputMask: input.held,
     inputBuffer: { ...working.inputBuffer },
