@@ -44,11 +44,16 @@ describe('按鍵映射（GDD 第 10.6 節）', () => {
     expect(keyEventToInputMask(fakeKeyEvent('KeyL'))).toBe(INPUT_BITS.DASH);
   });
 
-  it('J/U/I/R 映射至 ATTACK/PLACE_MARKER/SWAP/RESET', () => {
+  it('J/U/I/1/O/2/R 映射至 ATTACK/PLACE_MARKER/SWAP_1/SWAP_2/RESET（無按鍵衝突）', () => {
     expect(keyEventToInputMask(fakeKeyEvent('KeyJ'))).toBe(INPUT_BITS.ATTACK);
     expect(keyEventToInputMask(fakeKeyEvent('KeyU'))).toBe(INPUT_BITS.PLACE_MARKER);
-    expect(keyEventToInputMask(fakeKeyEvent('KeyI'))).toBe(INPUT_BITS.SWAP);
+    expect(keyEventToInputMask(fakeKeyEvent('KeyI'))).toBe(INPUT_BITS.SWAP_1);
+    expect(keyEventToInputMask(fakeKeyEvent('Digit1'))).toBe(INPUT_BITS.SWAP_1);
+    expect(keyEventToInputMask(fakeKeyEvent('KeyO'))).toBe(INPUT_BITS.SWAP_2);
+    expect(keyEventToInputMask(fakeKeyEvent('Digit2'))).toBe(INPUT_BITS.SWAP_2);
     expect(keyEventToInputMask(fakeKeyEvent('KeyR'))).toBe(INPUT_BITS.RESET);
+    // SWAP_1 與 SWAP_2 為獨立位元
+    expect(INPUT_BITS.SWAP_1 & INPUT_BITS.SWAP_2).toBe(0);
   });
 
   it('無對應按鍵回傳 0（不影響遮罩）', () => {

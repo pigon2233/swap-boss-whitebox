@@ -373,6 +373,15 @@ const EXPECTED_SPAWN_POINT_KEYS: ExactKeyMap<SpawnPoint> = {
   y: true,
 };
 
+const EXPECTED_MARKER_POINT_KEYS: ExactKeyMap<MarkerPoint> = {
+  id: true,
+  slot: true,
+  x: true,
+  y: true,
+  usesLeft: true,
+  placedFrame: true,
+};
+
 const EXPECTED_PLAYER_MELEE_KEYS: ExactKeyMap<PlayerMeleeState> = {
   phase: true,
   direction: true,
@@ -489,8 +498,8 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
       nextAttackInstanceId: 7,
       nextMarkerId: 4,
       markers: [
-        createMarkerPoint(1, pxToFixed(190), pxToFixed(460), 2, 5),
-        createMarkerPoint(2, pxToFixed(320), pxToFixed(460), 1, 18),
+        createMarkerPoint(1, pxToFixed(190), pxToFixed(460), 2, 5, 1),
+        createMarkerPoint(2, pxToFixed(320), pxToFixed(460), 1, 18, 2),
       ],
       spawn: {
         x: pxToFixed(180),
@@ -580,7 +589,7 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
     prevInputMask: (b) => ({ ...b, prevInputMask: INPUT_BITS.LEFT }),
     'inputBuffer.action': (b) => ({
       ...b,
-      inputBuffer: { ...b.inputBuffer, action: 'swap' },
+      inputBuffer: { ...b.inputBuffer, action: 'swap1' },
     }),
     'inputBuffer.ttl': (b) => ({
       ...b,
@@ -608,6 +617,7 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
           b.markers[0].y,
           b.markers[0].usesLeft,
           b.markers[0].placedFrame,
+          b.markers[0].slot,
         ),
         b.markers[1],
       ],
@@ -906,6 +916,9 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
     expect(Object.keys(initialState.player.swap).sort()).toEqual(
       Object.keys(EXPECTED_PLAYER_SWAP_KEYS).sort(),
     );
+    expect(Object.keys(richBase.markers[0]).sort()).toEqual(
+      Object.keys(EXPECTED_MARKER_POINT_KEYS).sort(),
+    );
 
     // 執行期遞迴列舉真實 SimState（初始狀態與完整狀態），雙向斷言零遺漏、零幽靈鍵
     expect(collectStateFieldPaths(initialState).sort()).toEqual(testedPaths);
@@ -970,9 +983,9 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
     expect(new Set(hashes).size).toBe(arrayCases.length);
   });
 
-  it('巢狀欄位 inputBuffer.action 所有合法動作值（含 null）皆產生不同雜湊', () => {
+  it('巢狀欄位 inputBuffer.action 所有合法動作值（含 swap1／swap2／null）皆產生不同雜湊', () => {
     const base = createRichBaseState();
-    const actions: readonly BufferedAction[] = ['swap', 'dash', 'jump', 'attack'];
+    const actions: readonly BufferedAction[] = ['swap1', 'swap2', 'dash', 'jump', 'attack'];
     const hashes = actions.map((action) =>
       hashSimState({
         ...base,
@@ -1021,7 +1034,7 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
     expect(new Set(hashes).size).toBe(hitboxCases.length);
   });
 
-  it('陣列欄位 markers 的空陣列、長度、順序與各屬性（id、x、y、usesLeft、placedFrame）改變皆產生不同雜湊', () => {
+  it('陣列欄位 markers 的空陣列、長度、順序與各屬性（id、slot、x、y、usesLeft、placedFrame）改變皆產生不同雜湊', () => {
     const base = createRichBaseState();
     const m0 = base.markers[0];
     const m1 = base.markers[1];
@@ -1031,6 +1044,7 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
       [m0, m1],
       [m1, m0],
       [{ ...m0, id: m0.id + 10 }, m1],
+      [{ ...m0, slot: 2 }, m1],
       [{ ...m0, x: m0.x + 1 }, m1],
       [{ ...m0, y: m0.y + 1 }, m1],
       [{ ...m0, usesLeft: m0.usesLeft + 1 }, m1],

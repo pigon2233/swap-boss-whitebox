@@ -234,7 +234,7 @@ describe('玩家受擊扣血（6F）與不觸發邊界條件', () => {
     };
 
     // 情境 A：Swap 第 1 幀原位受擊扣血 → hitstopHurtFrames (6F)
-    const hitInSwap = step(withMarker, INPUT_BITS.SWAP, goldenConfig, {
+    const hitInSwap = step(withMarker, INPUT_BITS.SWAP_1, goldenConfig, {
       world,
       damageSources: [
         createFakeHitOnPlayer(withMarker.player, { damage: 1, attackInstanceId: 21 }),
@@ -251,7 +251,7 @@ describe('玩家受擊扣血（6F）與不觸發邊界條件', () => {
       createAabb(targetTopX, spawnY, goldenConfig.player.hitbox.width, goldenConfig.player.hitbox.height),
       1,
     );
-    let s = step(withMarker, INPUT_BITS.SWAP, goldenConfig, { world, hazardZones: [hazardAtTarget] }).state;
+    let s = step(withMarker, INPUT_BITS.SWAP_1, goldenConfig, { world, hazardZones: [hazardAtTarget] }).state;
     expect(s.hitstopFrames).toBe(0);
     s = step(s, INPUT_MASK_NONE, goldenConfig, { world, hazardZones: [hazardAtTarget] }).state;
     expect(s.hitstopFrames).toBe(0);
@@ -407,14 +407,17 @@ describe('頓幀期間按鍵寫入 6F 輸入緩衝，結束第一個活動幀立
     const frozenIdle: SimState = {
       ...base,
       hitstopFrames: goldenConfig.feedback.hitstopHurtFrames, // 6F 頓幀
-      markers: [createMarkerPoint(1, pxToFixed(760), floorTopY, 2, 0)],
-      nextMarkerId: 2,
+      markers: [
+        createMarkerPoint(1, pxToFixed(760), floorTopY, 2, 0, 1),
+        createMarkerPoint(2, pxToFixed(920), floorTopY, 2, 0, 2),
+      ],
+      nextMarkerId: 3,
     };
 
     const cases: ReadonlyArray<{
       readonly name: string;
       readonly inputBit: InputMask;
-      readonly expectedBufferedAction: 'jump' | 'attack' | 'dash' | 'swap';
+      readonly expectedBufferedAction: 'jump' | 'attack' | 'dash' | 'swap1' | 'swap2';
       readonly assertTriggered: (afterResume: SimState) => void;
     }> = [
       {
@@ -444,11 +447,21 @@ describe('頓幀期間按鍵寫入 6F 輸入緩衝，結束第一個活動幀立
         },
       },
       {
-        name: '換位（SWAP）',
-        inputBit: INPUT_BITS.SWAP,
-        expectedBufferedAction: 'swap',
+        name: '換位 #1（SWAP_1）',
+        inputBit: INPUT_BITS.SWAP_1,
+        expectedBufferedAction: 'swap1',
         assertTriggered: (s) => {
           expect(s.player.state).toBe('Swap');
+          expect(s.player.swap.targetMarkerId).toBe(1);
+        },
+      },
+      {
+        name: '換位 #2（SWAP_2）',
+        inputBit: INPUT_BITS.SWAP_2,
+        expectedBufferedAction: 'swap2',
+        assertTriggered: (s) => {
+          expect(s.player.state).toBe('Swap');
+          expect(s.player.swap.targetMarkerId).toBe(2);
         },
       },
     ];
@@ -516,7 +529,7 @@ describe('頓幀期間按鍵寫入 6F 輸入緩衝，結束第一個活動幀立
     expect(resumed.inputBuffer.action).toBeNull();
   });
 
-  it('頓幀期間後按新動作覆蓋舊緩衝，且同幀多鍵遵守 換位 > 衝刺 > 跳 > 平 A 優先序', () => {
+  it('頓幀期間後按新動作覆蓋舊緩衝，且同幀多鍵遵守 換位 #1 > 換位 #2 > 衝刺 > 跳 > 平 A 優先序', () => {
     const { world, spawnX, spawnY } = createHitstopTestWorld();
     const base = createInitialSimState(goldenConfig, 1108, { x: spawnX, y: spawnY }, world);
     let state: SimState = { ...base, hitstopFrames: 3 };
@@ -525,13 +538,13 @@ describe('頓幀期間按鍵寫入 6F 輸入緩衝，結束第一個活動幀立
     state = step(state, INPUT_BITS.ATTACK, goldenConfig, { world }).state;
     expect(state.inputBuffer.action).toBe('attack');
 
-    // 頓幀第 2 幀同時按 JUMP 與 DASH → 覆蓋為 DASH（衝刺 > 跳）
-    state = step(state, INPUT_BITS.JUMP | INPUT_BITS.DASH, goldenConfig, { world }).state;
-    expect(state.inputBuffer.action).toBe('dash');
+    // 頓幀第 2 幀同時按 JUMP 與 SWAP_2 → 覆蓋為 swap2（換位 #2 > 跳）
+    state = step(state, INPUT_BITS.JUMP | INPUT_BITS.SWAP_2, goldenConfig, { world }).state;
+    expect(state.inputBuffer.action).toBe('swap2');
 
-    // 頓幀第 3 幀按 SWAP → 覆蓋為 SWAP
-    state = step(state, INPUT_BITS.SWAP, goldenConfig, { world }).state;
-    expect(state.inputBuffer.action).toBe('swap');
+    // 頓幀第 3 幀同時按 SWAP_1 與 DASH → 覆蓋為 swap1（換位 #1 > 衝刺）
+    state = step(state, INPUT_BITS.SWAP_1 | INPUT_BITS.DASH, goldenConfig, { world }).state;
+    expect(state.inputBuffer.action).toBe('swap1');
     expect(state.hitstopFrames).toBe(0);
   });
 });

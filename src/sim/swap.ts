@@ -1,5 +1,5 @@
-// src/sim/swap.ts｜4F 換位核心：純整數方向選點、第 3 幀交換與 8 向推擠、失敗取消、8F 間隔與傳送中受擊／Hazard 處理。
-// 規格依據：GDD v0.9 第 2.1、2.2、3、8、9.2、9.3、10.4、10.5 節。
+// src/sim/swap.ts｜4F 換位核心：專屬固定槽位（#1／#2）選點、第 3 幀交換與 8 向推擠、失敗取消、共用 8F 間隔與傳送中受擊／Hazard 處理。
+// 規格依據：GDD v0.12 第 2.1、2.2、3、8、9.2、9.3、10.4、10.5 節。
 // 全程純整數定點運算（1px = 256 單位），零浮點數，所有遊戲數值皆從 TunablesConfig 讀取。
 
 import { aabbOverlaps, getSolidContacts, overlapsSolidOrOutOfBounds } from './collision';
@@ -21,6 +21,7 @@ import {
   getPlayerMarkerFootPosition,
   getPlayerTopLeftFromMarker,
   type MarkerPoint,
+  type MarkerSlot,
 } from './marker';
 import {
   createIdleMeleeState,
@@ -30,9 +31,6 @@ import {
   type PlayerStateKind,
 } from './state';
 import { aabbCenterX, type Aabb, type HazardZone, type WorldData } from './world';
-
-/** 45° 純整數夾角判定倍數常數（cos²(45°) = 1/2，數學結構常數）。 */
-const ANGLE_45_DOT_SQ_MULTIPLIER = 2n;
 
 /** 第 3 幀推擠 8 方向名稱（固定搜尋優先序，GDD 第 10.5 節）。 */
 export type SwapPushDirectionName = 'N' | 'S' | 'E' | 'W' | 'NE' | 'NW' | 'SE' | 'SW';
@@ -244,96 +242,21 @@ export function findNewestMarker(markers: readonly MarkerPoint[]): MarkerPoint |
 }
 
 /**
- * 純整數判斷「方向向量 D」與「玩家→紀錄點向量 M」之夾角是否 ≤ 45°（GDD 第 10.5 節）：
- * - 條件：D·M > 0 且 (D·M)² × 2 ≥ |D|² × |M|²。
- * - 全程使用 BigInt 整數運算，零浮點數、無三角函式、無 2^53 溢位風險。
+ * 專屬固定槽位選點（純函式，對應 GDD v0.12 第 10.5 節）：
+ * - 只尋找 `m.slot === slot` 的紀錄點；
+ * - 若該槽位為空回傳 `null`（絕不退回傳送另一顆點，直接無效 no-op，不進入 Swap、不耗換位間隔）。
  */
-export function isWithinSwapDirectionCone(
-  dirX: AxisValue,
-  dirY: AxisValue,
-  vecX: number,
-  vecY: number,
-): boolean {
-  const safeVx = assertSafeInteger(vecX, 'markerVector.x');
-  const safeVy = assertSafeInteger(vecY, 'markerVector.y');
-  if (dirX === 0 && dirY === 0) {
-    return false;
-  }
-
-  const dx = BigInt(dirX);
-  const dy = BigInt(dirY);
-  const mx = BigInt(safeVx);
-  const my = BigInt(safeVy);
-
-  const dot = dx * mx + dy * my;
-  if (dot <= 0n) {
-    return false;
-  }
-
-  const dLenSq = dx * dx + dy * dy;
-  const mLenSq = mx * mx + my * my;
-  if (mLenSq === 0n) {
-    return false;
-  }
-
-  return dot * dot * ANGLE_45_DOT_SQ_MULTIPLIER >= dLenSq * mLenSq;
-}
-
-/**
- * 方向選點（純函式、純整數判定，對應 GDD 第 2.2、10.5 節）：
- * 1. 場上無紀錄點回傳 null；
- * 2. 無方向輸入（moveX === 0 && moveY === 0）時選最新放置的點；
- * 3. 有方向輸入時，以玩家腳下中心至各點向量 M 篩選夾角 ≤ 45° 之候選；
- *    候選中取 |M|² 最小者，同距離取較新放置的點；
- * 4. 若無任何符合夾角條件之候選，回退選最新放置的點。
- */
-export function selectSwapTargetMarker(
-  player: PlayerState,
+export function selectSwapTargetMarkerBySlot(
   markers: readonly MarkerPoint[],
-  moveX: AxisValue,
-  moveY: AxisValue,
+  slot: MarkerSlot,
 ): MarkerPoint | null {
-  if (markers.length === 0) {
-    return null;
-  }
-  if (moveX === 0 && moveY === 0) {
-    return findNewestMarker(markers);
-  }
-
-  const playerFoot = getPlayerMarkerFootPosition(player);
-
-  let bestCandidate: MarkerPoint | null = null;
-  let bestCandidateIndex = -1;
-  let bestDistSq = 0n;
-
+  const safeSlot = assertSafeInteger(slot, 'swap.slot');
   for (let i = 0; i < markers.length; i++) {
-    const marker = markers[i];
-    const mx = assertSafeInteger(marker.x - playerFoot.x, 'swapVec.x');
-    const my = assertSafeInteger(marker.y - playerFoot.y, 'swapVec.y');
-
-    if (!isWithinSwapDirectionCone(moveX, moveY, mx, my)) {
-      continue;
-    }
-
-    const bx = BigInt(mx);
-    const by = BigInt(my);
-    const distSq = bx * bx + by * by;
-
-    if (
-      bestCandidate === null ||
-      distSq < bestDistSq ||
-      (distSq === bestDistSq && isNewerMarker(marker, i, bestCandidate, bestCandidateIndex))
-    ) {
-      bestCandidate = marker;
-      bestCandidateIndex = i;
-      bestDistSq = distSq;
+    if (markers[i].slot === safeSlot) {
+      return markers[i];
     }
   }
-
-  if (bestCandidate !== null) {
-    return bestCandidate;
-  }
-  return findNewestMarker(markers);
+  return null;
 }
 
 /**
@@ -405,40 +328,43 @@ export function findSwapPushOutPosition(
   return null;
 }
 
-/** 檢查玩家目前是否滿足換位前置條件（場上至少 1 個紀錄點且已過 8F 間隔）。 */
+/** 檢查玩家目前是否滿足指定槽位換位前置條件（指定槽位有紀錄點且已過共用 8F 間隔）。 */
 export function canStartSwap(
   player: PlayerState,
   markers: readonly MarkerPoint[],
+  slot: MarkerSlot,
 ): boolean {
-  return markers.length > 0 && player.swap.intervalFrames === 0;
+  return (
+    player.swap.intervalFrames === 0 &&
+    selectSwapTargetMarkerBySlot(markers, slot) !== null
+  );
 }
 
 /**
- * 嘗試發動 4F 換位（純函式，對應 GDD 第 2.2、8、10.5 節）：
- * - 場上無紀錄點或尚在 8F 間隔內時回傳 null（不消耗輸入緩衝）。
+ * 嘗試發動指定槽位 4F 換位（純函式，對應 GDD v0.12 第 2.2、8、10.5 節）：
+ * - 指定槽位為空或尚在共用 8F 間隔內時回傳 null（直接 no-op，絕不退回另一顆點、不進入 Swap、不耗間隔）。
  * - 成功時：
- *   - 依方向選點選出目標紀錄點；
+ *   - 鎖定該固定槽位的目標紀錄點；
  *   - 記錄玩家原位、原腳底座標、目標玩家左上角與原始速度（savedVx／savedVy）；
  *   - 4F 期間暫停重力、凍結速度為 0；位置暫留原位（第 1–2 幀受擊框於原位）；
  *   - 維持朝向不變、維持既有獨立無敵幀不變（換位本身不提供無敵、不造成傷害）；
- *   - 自換位開始幀起算 intervalFrames（若第 3 幀推擠失敗取消則歸 0）；
+ *   - 自換位開始幀起算共用 intervalFrames（若第 3 幀推擠失敗取消則歸 0）；
  *   - 轉入 Swap 狀態（stateFrame = 0）。
  */
 export function tryStartSwap(
   player: PlayerState,
   markers: readonly MarkerPoint[],
-  moveX: AxisValue,
-  moveY: AxisValue,
+  slot: MarkerSlot,
   frame: number,
   config: TunablesConfig,
   reason = 'swap',
 ): StartSwapResult | null {
   const safeFrame = assertSafeInteger(frame, 'frame');
-  if (!canStartSwap(player, markers)) {
+  if (!canStartSwap(player, markers, slot)) {
     return null;
   }
 
-  const targetMarker = selectSwapTargetMarker(player, markers, moveX, moveY);
+  const targetMarker = selectSwapTargetMarkerBySlot(markers, slot);
   if (targetMarker === null) {
     return null;
   }

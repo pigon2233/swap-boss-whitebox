@@ -27,7 +27,7 @@ const config = parseTunablesJson(
   readFileSync(resolve(root, 'tests/fixtures/golden-tunables.json'), 'utf8'),
 );
 const move = config.player.move;
-const { JUMP, ATTACK, DASH, SWAP, LEFT, RIGHT, DOWN } = INPUT_BITS;
+const { JUMP, ATTACK, DASH, SWAP_1, LEFT, RIGHT, DOWN } = INPUT_BITS;
 const FLOOR_Y = pxToFixed(1000);
 const GROUND_Y = FLOOR_Y - config.player.hitbox.height;
 
@@ -205,7 +205,7 @@ describe('T-11D 頓幀邊緣與緩衝銜接', () => {
     for (let pressAt = startupFrames + 1; pressAt <= startupFrames + freeze; pressAt++) {
       const masks = Array<InputMask>(recoveryFrame + 1).fill(INPUT_MASK_NONE);
       masks[0] = ATTACK;
-      masks[pressAt] = SWAP;
+      masks[pressAt] = SWAP_1;
       const states = run(start, masks, { attackTargets: [ROOM_TARGET] });
       expect(states[recoveryFrame - 1].player.state).toBe('MeleeAttack');
       expect(states[recoveryFrame].player.state).toBe('Swap');
@@ -234,7 +234,7 @@ describe('T-11D 4F 換位途中受擊頓幀', () => {
     for (let hitF = 1; hitF <= config.swap.teleportFrames; hitF++) {
       let s = start;
       for (let f = 1; f <= config.swap.teleportFrames; f++) {
-        s = step(s, f === 1 ? SWAP : 0, config, {
+        s = step(s, f === 1 ? SWAP_1 : 0, config, {
           world,
           damageSources: f === hitF ? [everywhere] : [],
         }).state;

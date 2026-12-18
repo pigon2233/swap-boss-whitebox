@@ -470,7 +470,7 @@ describe('HP 歸零進 Dead、Dead 鎖定輸入、inCombat 與白盒重置（GDD
       attackInstanceId: 400,
       side: 'right',
     });
-    const deadRes = step(state, INPUT_BITS.RIGHT | INPUT_BITS.SWAP, goldenConfig, {
+    const deadRes = step(state, INPUT_BITS.RIGHT | INPUT_BITS.SWAP_1, goldenConfig, {
       world,
       damageSources: [fatalHit],
     });
@@ -495,7 +495,7 @@ describe('HP 歸零進 Dead、Dead 鎖定輸入、inCombat 與白盒重置（GDD
     // Dead 期間輸入方向、跳、攻擊並注入新傷害來源：全部鎖定與忽略
     const nextRes = step(
       state,
-      INPUT_BITS.LEFT | INPUT_BITS.JUMP | INPUT_BITS.SWAP,
+      INPUT_BITS.LEFT | INPUT_BITS.JUMP | INPUT_BITS.SWAP_1,
       goldenConfig,
       {
         world,

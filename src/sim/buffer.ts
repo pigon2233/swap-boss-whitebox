@@ -1,19 +1,20 @@
-// src/sim/buffer.ts｜單格輸入緩衝（GDD 第 2.2、10.6 節）。
+// src/sim/buffer.ts｜單格輸入緩衝（GDD v0.12 第 2.2、10.6 節）。
 // 規則：
-// - 僅對「換位、衝刺、跳、平 A」四個動作生效；緩衝只存一個動作，新輸入覆蓋舊的。
-// - 同幀同時按下時優先序：換位（swap）> 衝刺（dash）> 跳（jump）> 平 A（attack）。
+// - 僅對「換位 #1、換位 #2、衝刺、跳、平 A」五個動作生效；緩衝只存一個動作，新輸入覆蓋舊的。
+// - 同幀同時按下時優先序：換位 #1（swap1）> 換位 #2（swap2）> 衝刺（dash）> 跳（jump）> 平 A（attack）。
 // - 有效幀數從 config.input.bufferFrames 讀取（初值 6）：
 //   按下當幀 TTL = bufferFrames；每幀先嘗試消耗，未消耗則在幀末 TTL - 1；TTL 歸零失效。
 
 import { assertSafeInteger } from './fixed';
 import { assertInputMask, INPUT_BITS, type InputBit, type InputMask } from './input';
 
-/** 可寫入單格輸入緩衝的動作種類（GDD 第 2.2 節）。 */
-export type BufferedAction = 'swap' | 'dash' | 'jump' | 'attack';
+/** 可寫入單格輸入緩衝的動作種類（GDD v0.12 第 2.2 節）。 */
+export type BufferedAction = 'swap1' | 'swap2' | 'dash' | 'jump' | 'attack';
 
-/** 同幀優先序：換位 > 衝刺 > 跳 > 平 A（GDD 第 2.2 節）。 */
+/** 同幀優先序：換位 #1 > 換位 #2 > 衝刺 > 跳 > 平 A（GDD v0.12 第 2.2 節）。 */
 export const BUFFER_ACTION_PRIORITY: readonly BufferedAction[] = [
-  'swap',
+  'swap1',
+  'swap2',
   'dash',
   'jump',
   'attack',
@@ -21,14 +22,16 @@ export const BUFFER_ACTION_PRIORITY: readonly BufferedAction[] = [
 
 /** 緩衝動作整數代碼（保留給雜湊與序列化使用）。 */
 export const BUFFERED_ACTION_IDS: Readonly<Record<BufferedAction, number>> = {
-  swap: 1,
-  dash: 2,
-  jump: 3,
-  attack: 4,
+  swap1: 1,
+  swap2: 2,
+  dash: 3,
+  jump: 4,
+  attack: 5,
 };
 
 const BUFFER_ACTION_BITS: Readonly<Record<BufferedAction, InputBit>> = {
-  swap: INPUT_BITS.SWAP,
+  swap1: INPUT_BITS.SWAP_1,
+  swap2: INPUT_BITS.SWAP_2,
   dash: INPUT_BITS.DASH,
   jump: INPUT_BITS.JUMP,
   attack: INPUT_BITS.ATTACK,
@@ -76,7 +79,7 @@ export function assertInputBufferState(buffer: InputBufferState): InputBufferSta
 }
 
 /**
- * 依同幀優先序（換位 > 衝刺 > 跳 > 平 A）從按下邊緣遮罩挑出單一可緩衝動作。
+ * 依同幀優先序（換位 #1 > 換位 #2 > 衝刺 > 跳 > 平 A）從按下邊緣遮罩挑出單一可緩衝動作。
  * 若按下邊緣不包含任何可緩衝動作，回傳 null。
  */
 export function pickBufferedAction(pressedMask: InputMask): BufferedAction | null {

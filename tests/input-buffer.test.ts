@@ -35,10 +35,13 @@ const goldenRaw = readFileSync(resolve(root, 'tests/fixtures/golden-tunables.jso
 const goldenConfig = parseTunablesJson(goldenRaw);
 
 describe('輸入位元遮罩與按下邊緣（input.ts）', () => {
-  it('全部 10 個輸入位元互不重疊且可任意組合', () => {
+  it('全部 11 個輸入位元互不重疊且可任意組合（含 SWAP_1 與 SWAP_2 獨立位元）', () => {
     const bits = Object.values(INPUT_BITS);
-    expect(bits.length).toBe(10);
-    expect(new Set(bits).size).toBe(10);
+    expect(bits.length).toBe(11);
+    expect(new Set(bits).size).toBe(11);
+    expect(INPUT_BITS.SWAP_1).toBe(1 << 8);
+    expect(INPUT_BITS.RESET).toBe(1 << 9);
+    expect(INPUT_BITS.SWAP_2).toBe(1 << 10);
 
     let union = 0;
     for (const bit of bits) {
@@ -52,14 +55,16 @@ describe('輸入位元遮罩與按下邊緣（input.ts）', () => {
       up: true,
       jump: true,
       placeMarker: true,
-      swap: true,
+      swap1: true,
+      swap2: true,
       reset: true,
     });
     expect(hasInput(combined, INPUT_BITS.LEFT)).toBe(true);
     expect(hasInput(combined, INPUT_BITS.UP)).toBe(true);
     expect(hasInput(combined, INPUT_BITS.JUMP)).toBe(true);
     expect(hasInput(combined, INPUT_BITS.PLACE_MARKER)).toBe(true);
-    expect(hasInput(combined, INPUT_BITS.SWAP)).toBe(true);
+    expect(hasInput(combined, INPUT_BITS.SWAP_1)).toBe(true);
+    expect(hasInput(combined, INPUT_BITS.SWAP_2)).toBe(true);
     expect(hasInput(combined, INPUT_BITS.RESET)).toBe(true);
     expect(hasInput(combined, INPUT_BITS.RIGHT)).toBe(false);
     expect(hasInput(combined, INPUT_BITS.DASH)).toBe(false);
@@ -158,12 +163,12 @@ describe('單格輸入緩衝（buffer.ts 與 step 整合）', () => {
     let actionOnFrame7: BufferedAction | null = 'jump';
 
     for (let i = 1; i <= 7; i++) {
-      const mask = i === 1 ? INPUT_BITS.SWAP : INPUT_MASK_NONE;
+      const mask = i === 1 ? INPUT_BITS.SWAP_1 : INPUT_MASK_NONE;
       const result = step(state, mask, goldenConfig, {
         hooks: {
           onStateMachine: (ctx) => {
             if (i === 6) {
-              const consumed = consumeInputBuffer(ctx.inputBuffer, 'swap');
+              const consumed = consumeInputBuffer(ctx.inputBuffer, 'swap1');
               consumedOnFrame6 = consumed.consumed;
               return { inputBuffer: consumed.buffer };
             }
@@ -176,7 +181,7 @@ describe('單格輸入緩衝（buffer.ts 與 step 整合）', () => {
       state = result.state;
     }
 
-    expect(consumedOnFrame6).toBe('swap');
+    expect(consumedOnFrame6).toBe('swap1');
     expect(actionOnFrame7).toBeNull();
   });
 
@@ -246,12 +251,21 @@ describe('單格輸入緩衝（buffer.ts 與 step 整合）', () => {
     ]);
   });
 
-  it('同幀優先序嚴格遵守：換位 > 衝刺 > 跳 > 平 A', () => {
+  it('同幀優先序嚴格遵守：換位 #1 > 換位 #2 > 衝刺 > 跳 > 平 A', () => {
     expect(
       pickBufferedAction(
-        INPUT_BITS.SWAP | INPUT_BITS.DASH | INPUT_BITS.JUMP | INPUT_BITS.ATTACK,
+        INPUT_BITS.SWAP_1 |
+          INPUT_BITS.SWAP_2 |
+          INPUT_BITS.DASH |
+          INPUT_BITS.JUMP |
+          INPUT_BITS.ATTACK,
       ),
-    ).toBe('swap');
+    ).toBe('swap1');
+    expect(
+      pickBufferedAction(
+        INPUT_BITS.SWAP_2 | INPUT_BITS.DASH | INPUT_BITS.JUMP | INPUT_BITS.ATTACK,
+      ),
+    ).toBe('swap2');
     expect(
       pickBufferedAction(INPUT_BITS.DASH | INPUT_BITS.JUMP | INPUT_BITS.ATTACK),
     ).toBe('dash');
@@ -268,13 +282,17 @@ describe('單格輸入緩衝（buffer.ts 與 step 整合）', () => {
       ),
     ).toBeNull();
 
-    // 透過 step 驗證同幀四鍵齊按會寫入 swap；次幀持續按住 swap 且新按下 attack 則以新按下邊緣覆蓋為 attack
+    // 透過 step 驗證同幀全按會寫入 swap1；次幀持續按住 swap1 且新按下 swap2 → 覆蓋為 swap2；再按 attack → 覆蓋為 attack
     let state = createInitialSimState(goldenConfig, 104);
     const seen: Array<BufferedAction | null> = [];
 
     const r1 = step(
       state,
-      INPUT_BITS.SWAP | INPUT_BITS.DASH | INPUT_BITS.JUMP | INPUT_BITS.ATTACK,
+      INPUT_BITS.SWAP_1 |
+        INPUT_BITS.SWAP_2 |
+        INPUT_BITS.DASH |
+        INPUT_BITS.JUMP |
+        INPUT_BITS.ATTACK,
       goldenConfig,
       {
         hooks: {
@@ -286,8 +304,8 @@ describe('單格輸入緩衝（buffer.ts 與 step 整合）', () => {
     );
     state = r1.state;
 
-    // 放開 attack 後持續按住 swap
-    const r2 = step(state, INPUT_BITS.SWAP, goldenConfig, {
+    // 放開其他鍵、僅持續按住 swap1
+    const r2 = step(state, INPUT_BITS.SWAP_1, goldenConfig, {
       hooks: {
         onStateMachine: (ctx) => {
           seen.push(ctx.inputBuffer.action);
@@ -296,8 +314,8 @@ describe('單格輸入緩衝（buffer.ts 與 step 整合）', () => {
     });
     state = r2.state;
 
-    // 仍按住 swap（無邊緣），同時新按下 attack（有邊緣）→ 覆蓋為 attack
-    const r3 = step(state, INPUT_BITS.SWAP | INPUT_BITS.ATTACK, goldenConfig, {
+    // 仍按住 swap1（無邊緣），同時新按下 swap2（有邊緣）→ 覆蓋為 swap2
+    const r3 = step(state, INPUT_BITS.SWAP_1 | INPUT_BITS.SWAP_2, goldenConfig, {
       hooks: {
         onStateMachine: (ctx) => {
           seen.push(ctx.inputBuffer.action);
@@ -306,7 +324,22 @@ describe('單格輸入緩衝（buffer.ts 與 step 整合）', () => {
     });
     state = r3.state;
 
-    expect(seen).toEqual(['swap', 'swap', 'attack']);
+    // 仍按住 swap1+swap2，同時新按下 attack（有邊緣）→ 覆蓋為 attack
+    const r4 = step(
+      state,
+      INPUT_BITS.SWAP_1 | INPUT_BITS.SWAP_2 | INPUT_BITS.ATTACK,
+      goldenConfig,
+      {
+        hooks: {
+          onStateMachine: (ctx) => {
+            seen.push(ctx.inputBuffer.action);
+          },
+        },
+      },
+    );
+    state = r4.state;
+
+    expect(seen).toEqual(['swap1', 'swap1', 'swap2', 'attack']);
   });
 
   it('非緩衝輸入（place_marker、reset、方向鍵）不覆蓋既有緩衝', () => {
@@ -355,10 +388,11 @@ describe('單格輸入緩衝（buffer.ts 與 step 整合）', () => {
     buf = writeInputBuffer(buf, INPUT_BITS.JUMP, 10, 2);
     expect(hasBufferedAction(buf)).toBe(true);
     expect(hasBufferedAction(buf, 'jump')).toBe(true);
-    expect(hasBufferedAction(buf, 'swap')).toBe(false);
+    expect(hasBufferedAction(buf, 'swap1')).toBe(false);
+    expect(hasBufferedAction(buf, 'swap2')).toBe(false);
 
     // 動作不符不消耗
-    const miss = consumeInputBuffer(buf, 'swap');
+    const miss = consumeInputBuffer(buf, 'swap1');
     expect(miss.consumed).toBeNull();
     expect(miss.buffer.action).toBe('jump');
     expect(miss.buffer.ttl).toBe(2);

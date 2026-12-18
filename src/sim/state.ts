@@ -28,7 +28,9 @@ import {
   clearAllMarkers,
   INITIAL_MARKER_ID,
   type MarkerPoint,
+  type MarkerSlot,
 } from './marker';
+export type { MarkerPoint, MarkerSlot };
 import { createRngState, type RngState } from './rng';
 import type { WorldData } from './world';
 

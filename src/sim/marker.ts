@@ -1,5 +1,5 @@
-// src/sim/marker.ts｜放置紀錄點與紀錄點管理（FIFO 上限 2 個、每點 usesLeft = 2、冷卻 180F、Hazard 與空中禁止放點）。
-// 規格依據：GDD v0.9 第 2.1、3、6 節漏洞 05、第 8、9.3、10.5、10.6 節。
+// src/sim/marker.ts｜放置紀錄點與固定雙槽位紀錄點管理（#1/#2 固定槽位、FIFO 覆蓋沿用原槽位、每點 usesLeft = 2、冷卻 180F、Hazard 與空中禁止放點）。
+// 規格依據：GDD v0.12 第 2.1、3、6 節漏洞 05、第 8、9.3、10.5、10.6 節。
 // 全程純整數定點運算（1px = 256 單位），零浮點數，所有遊戲數值皆從 TunablesConfig 讀取。
 
 import { aabbOverlaps } from './collision';
@@ -12,10 +12,18 @@ import { aabbBottom, aabbCenterX, type Aabb, type HazardZone } from './world';
 /** 初始紀錄點唯一識別碼起始值（結構常數：正整數單調遞增）。 */
 export const INITIAL_MARKER_ID = 1;
 
-/** 場上單一換位紀錄點（純整數定點座標，位置對應玩家腳下底部中心點）。 */
+/** 紀錄點固定槽位編號（白盒初值 maxCount = 2，對應專屬按鍵 #1 與 #2）。 */
+export type MarkerSlot = 1 | 2;
+
+/** 預設紀錄點槽位（結構常數）。 */
+export const DEFAULT_MARKER_SLOT: MarkerSlot = 1;
+
+/** 場上單一換位紀錄點（純整數定點座標，位置對應玩家腳下底部中心點，綁定固定槽位不改號）。 */
 export interface MarkerPoint {
   /** 單調遞增正整數唯一識別碼（同時反映放置先後順序）。 */
   readonly id: number;
+  /** 固定槽位編號（#1 或 #2；另一點耗盡或遭清除時絕不重新編號）。 */
+  readonly slot: MarkerSlot;
   /** 紀錄點水平座標（定點整數，1px = 256 單位，玩家腳下中心 x）。 */
   readonly x: number;
   /** 紀錄點垂直座標（定點整數，1px = 256 單位，玩家腳底 y）。 */
@@ -58,6 +66,7 @@ export interface PlaceMarkerResult {
 /** 驗證單一紀錄點所有欄位皆為合法安全整數且語意正確。 */
 export function assertMarkerPoint(marker: MarkerPoint, label = 'marker'): MarkerPoint {
   const id = assertSafeInteger(marker.id, `${label}.id`);
+  const slot = assertSafeInteger(marker.slot, `${label}.slot`);
   const x = assertSafeInteger(marker.x, `${label}.x`);
   const y = assertSafeInteger(marker.y, `${label}.y`);
   const usesLeft = assertSafeInteger(marker.usesLeft, `${label}.usesLeft`);
@@ -65,6 +74,9 @@ export function assertMarkerPoint(marker: MarkerPoint, label = 'marker'): Marker
 
   if (id <= 0) {
     throw new Error(`${label}.id 必須為正整數，實際值：${id}`);
+  }
+  if (slot <= 0) {
+    throw new Error(`${label}.slot 必須為正整數槽位，實際值：${slot}`);
   }
   if (usesLeft <= 0) {
     throw new Error(`${label}.usesLeft 必須為正整數，實際值：${usesLeft}`);
@@ -75,6 +87,7 @@ export function assertMarkerPoint(marker: MarkerPoint, label = 'marker'): Marker
 
   return {
     id,
+    slot: slot as MarkerSlot,
     x,
     y,
     usesLeft,
@@ -82,15 +95,16 @@ export function assertMarkerPoint(marker: MarkerPoint, label = 'marker'): Marker
   };
 }
 
-/** 建立並驗證單一紀錄點物件。 */
+/** 建立並驗證單一紀錄點物件（slot 預設為 #1 槽位）。 */
 export function createMarkerPoint(
   id: number,
   x: number,
   y: number,
   usesLeft: number,
   placedFrame: number,
+  slot: MarkerSlot = DEFAULT_MARKER_SLOT,
 ): MarkerPoint {
-  return assertMarkerPoint({ id, x, y, usesLeft, placedFrame }, 'marker');
+  return assertMarkerPoint({ id, slot, x, y, usesLeft, placedFrame }, 'marker');
 }
 
 /** 深度複製紀錄點清單（確保不可變性）。 */
@@ -100,6 +114,7 @@ export function cloneMarkers(markers: readonly MarkerPoint[]): MarkerPoint[] {
     const m = markers[i];
     cloned.push({
       id: m.id,
+      slot: m.slot,
       x: m.x,
       y: m.y,
       usesLeft: m.usesLeft,
@@ -230,10 +245,142 @@ export function canPlaceMarker(
   return true;
 }
 
+/** 比較兩紀錄點何者較早放置（依 placedFrame，同幀比 id，再比陣列索引）。 */
+function isOlderMarker(
+  candidate: MarkerPoint,
+  candidateIndex: number,
+  current: MarkerPoint,
+  currentIndex: number,
+): boolean {
+  if (candidate.placedFrame !== current.placedFrame) {
+    return candidate.placedFrame < current.placedFrame;
+  }
+  if (candidate.id !== current.id) {
+    return candidate.id < current.id;
+  }
+  return candidateIndex < currentIndex;
+}
+
+/** 找出清單中最早放置的紀錄點索引（清單為空時回傳 -1）。 */
+function findOldestMarkerIndex(markers: readonly MarkerPoint[]): number {
+  if (markers.length === 0) {
+    return -1;
+  }
+  let oldestIdx = 0;
+  for (let i = 1; i < markers.length; i++) {
+    if (isOlderMarker(markers[i], i, markers[oldestIdx], oldestIdx)) {
+      oldestIdx = i;
+    }
+  }
+  return oldestIdx;
+}
+
+/** 依序檢查 1..maxCount 找出第一個空槽位（全滿時回傳 null）。 */
+export function findFirstEmptyMarkerSlot(
+  markers: readonly MarkerPoint[],
+  maxCount: number,
+): MarkerSlot | null {
+  const safeMaxCount = assertSafeInteger(maxCount, 'config.marker.maxCount');
+  for (let slot = 1; slot <= safeMaxCount; slot++) {
+    let occupied = false;
+    for (let i = 0; i < markers.length; i++) {
+      if (markers[i].slot === slot) {
+        occupied = true;
+        break;
+      }
+    }
+    if (!occupied) {
+      return slot as MarkerSlot;
+    }
+  }
+  return null;
+}
+
+/** 固定槽位放點結果（純函式）。 */
+export interface PlaceFixedSlotResult {
+  readonly markers: readonly MarkerPoint[];
+  readonly placedMarker: MarkerPoint;
+  readonly removed: readonly MarkerPoint[];
+}
+
+/**
+ * 固定槽位放點與 FIFO 覆蓋（防肌肉記憶錯亂，GDD v0.12 第 10.5 節）：
+ * - 若 #1 槽位空 → 放入 #1；
+ * - 否則若 #2 槽位空 → 放入 #2（一般化至 1..maxCount 第一個空槽）；
+ * - 否則（全部槽位皆滿）→ FIFO 覆蓋較早放置的那一顆（依 placedFrame，同幀比 id），
+ *   並沿用被覆蓋那顆的 slot 編號，另一顆未動的點絕不重新編號！
+ * 純函式，不修改傳入陣列。
+ */
+export function placeMarkerInFixedSlot(
+  markers: readonly MarkerPoint[],
+  id: number,
+  x: number,
+  y: number,
+  usesLeft: number,
+  placedFrame: number,
+  maxCount: number,
+): PlaceFixedSlotResult {
+  const safeMaxCount = assertSafeInteger(maxCount, 'config.marker.maxCount');
+  if (safeMaxCount < 0) {
+    throw new Error(`config.marker.maxCount 不可為負數，實際值：${safeMaxCount}`);
+  }
+
+  if (safeMaxCount === 0) {
+    const placedMarker = createMarkerPoint(id, x, y, usesLeft, placedFrame, DEFAULT_MARKER_SLOT);
+    const removed = cloneMarkers(markers);
+    removed.push(placedMarker);
+    return {
+      markers: [],
+      placedMarker,
+      removed,
+    };
+  }
+
+  const working = cloneMarkers(markers);
+  const removed: MarkerPoint[] = [];
+  const emptySlot = findFirstEmptyMarkerSlot(working, safeMaxCount);
+
+  if (emptySlot !== null && working.length < safeMaxCount) {
+    const placedMarker = createMarkerPoint(id, x, y, usesLeft, placedFrame, emptySlot);
+    working.push(placedMarker);
+    return {
+      markers: working,
+      placedMarker,
+      removed,
+    };
+  }
+
+  // 所有槽位皆滿：FIFO 覆蓋最早放置的點並沿用其原槽位，其他點絕不改號
+  const oldestIdx = findOldestMarkerIndex(working);
+  let targetSlot: MarkerSlot = DEFAULT_MARKER_SLOT;
+  if (oldestIdx >= 0) {
+    const evicted = working.splice(oldestIdx, 1)[0];
+    removed.push(evicted);
+    targetSlot = evicted.slot;
+  }
+
+  // 防呆：若執行期調小 maxCount 導致仍達上限，持續依 FIFO 移除最早點
+  while (working.length >= safeMaxCount) {
+    const extraOldestIdx = findOldestMarkerIndex(working);
+    if (extraOldestIdx < 0) {
+      break;
+    }
+    const extraEvicted = working.splice(extraOldestIdx, 1)[0];
+    removed.push(extraEvicted);
+  }
+
+  const placedMarker = createMarkerPoint(id, x, y, usesLeft, placedFrame, targetSlot);
+  working.push(placedMarker);
+  return {
+    markers: working,
+    placedMarker,
+    removed,
+  };
+}
+
 /**
  * 以嚴格 FIFO 規則加入新紀錄點並維持場上上限（GDD 第 3、8 節）：
- * - 陣列順序為由舊到新（索引 0 最舊，尾端最新）。
- * - 超過 maxCount 時從頭端移除最舊的紀錄點，不論其 usesLeft 剩餘次數。
+ * - 超過 maxCount 時依 placedFrame（同幀比 id）移除最早放置的紀錄點，不論其 usesLeft 剩餘次數。
  * 純函式，不修改傳入陣列。
  */
 export function addMarkerFifo(
@@ -259,16 +406,44 @@ export function addMarkerFifo(
 
   const removed: MarkerPoint[] = [];
   while (combined.length > safeMaxCount) {
-    const oldest = combined.shift();
-    if (oldest !== undefined) {
-      removed.push(oldest);
+    const oldestIdx = findOldestMarkerIndex(combined);
+    if (oldestIdx < 0) {
+      break;
     }
+    const oldest = combined.splice(oldestIdx, 1)[0];
+    removed.push(oldest);
   }
 
   return {
     markers: combined,
     removed,
   };
+}
+
+/**
+ * 依 ID 移除單一紀錄點（例如遭 Boss 抹點清除），只移除該點，其餘點的固定槽位絕不改號。
+ * 純函式，不修改傳入陣列。
+ */
+export function removeMarkerById(
+  markers: readonly MarkerPoint[],
+  markerId: number,
+): readonly MarkerPoint[] {
+  const safeId = assertSafeInteger(markerId, 'markerId');
+  const next: MarkerPoint[] = [];
+  for (let i = 0; i < markers.length; i++) {
+    const m = markers[i];
+    if (m.id !== safeId) {
+      next.push({
+        id: m.id,
+        slot: m.slot,
+        x: m.x,
+        y: m.y,
+        usesLeft: m.usesLeft,
+        placedFrame: m.placedFrame,
+      });
+    }
+  }
+  return next;
 }
 
 /**
@@ -317,14 +492,16 @@ export function tryPlaceMarker(
   const { totalFrames } = getPlaceMarkerDurations(config);
 
   const foot = getPlayerMarkerFootPosition(player);
-  const placedMarker = createMarkerPoint(
+  const placedResult = placeMarkerInFixedSlot(
+    markers,
     safeNextId,
     foot.x,
     foot.y,
     initialUsesLeft,
     safeFrame,
+    maxCount,
   );
-  const fifoResult = addMarkerFifo(markers, placedMarker, maxCount);
+  const placedMarker = placedResult.placedMarker;
 
   // 放置冷卻只在戰鬥中計算；脫戰不進冷卻且立即歸零（GDD 第 3、8 節）
   const nextCooldown = inCombat ? cooldownFrames : 0;
@@ -363,10 +540,10 @@ export function tryPlaceMarker(
 
   return {
     player: nextPlayer,
-    markers: fifoResult.markers,
+    markers: placedResult.markers,
     nextMarkerId: assertSafeInteger(safeNextId + 1, 'nextMarkerId'),
     placedMarker,
-    removedMarkers: fifoResult.removed,
+    removedMarkers: placedResult.removed,
     event,
   };
 }
@@ -458,6 +635,7 @@ export function applyMarkerSwapExchange(
     if (m.id !== safeId) {
       nextMarkers.push({
         id: m.id,
+        slot: m.slot,
         x: m.x,
         y: m.y,
         usesLeft: m.usesLeft,
@@ -471,7 +649,14 @@ export function applyMarkerSwapExchange(
     if (nextUsesLeft <= 0) {
       destroyed = true;
     } else {
-      updatedMarker = createMarkerPoint(m.id, safeX, safeY, nextUsesLeft, m.placedFrame);
+      updatedMarker = createMarkerPoint(
+        m.id,
+        safeX,
+        safeY,
+        nextUsesLeft,
+        m.placedFrame,
+        m.slot,
+      );
       nextMarkers.push(updatedMarker);
     }
   }

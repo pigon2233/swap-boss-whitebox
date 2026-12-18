@@ -39,6 +39,7 @@ import {
   INITIAL_MARKER_ID,
   tryPlaceMarker,
   type MarkerPoint,
+  type MarkerSlot,
 } from './marker';
 import {
   buildActiveMeleeHitboxes,
@@ -306,6 +307,23 @@ function meleeJumpFlags(jump: BufferedJumpResult | null): PlayerFrameMoveFlags {
   };
 }
 
+/** 單格緩衝中待處理的專屬槽位換位請求（#1 或 #2）。 */
+interface BufferedSwapRequest {
+  readonly action: 'swap1' | 'swap2';
+  readonly slot: MarkerSlot;
+}
+
+/** 讀取緩衝中的專屬槽位換位請求（若非換位動作則回傳 null）。 */
+function getBufferedSwapRequest(buffer: InputBufferState): BufferedSwapRequest | null {
+  if (hasBufferedAction(buffer, 'swap1')) {
+    return { action: 'swap1', slot: 1 };
+  }
+  if (hasBufferedAction(buffer, 'swap2')) {
+    return { action: 'swap2', slot: 2 };
+  }
+  return null;
+}
+
 /** 複製玩家狀態（確保巢狀物件與陣列欄位完全獨立）。 */
 function clonePlayer(player: PlayerState): PlayerState {
   return {
@@ -449,21 +467,21 @@ export function stepPlayerStateMachine(
       };
     }
 
-    // 硬直結束那一幀（GDD 第 2.1、2.2、2.3 節）：
-    // 若 6F 緩衝內仍有有效換位請求、有可用目標紀錄點且已過 8F 換位間隔，立刻發動換位；
+    // 硬直結束那一幀（GDD v0.12 第 2.1、2.2、2.3 節）：
+    // 若 6F 緩衝內仍有有效專屬槽位換位請求、該槽位有紀錄點且已過共用 8F 換位間隔，立刻發動換位；
     // 否則依一般結束流程轉回 Idle／Run／Air 並允許同幀消費其他有效緩衝。
-    if (hasBufferedAction(currentBuffer, 'swap')) {
+    const bufferedSwapAfterHurt = getBufferedSwapRequest(currentBuffer);
+    if (bufferedSwapAfterHurt !== null) {
       const swapped = tryStartSwap(
         currentPlayer,
         currentMarkers,
-        input.moveX,
-        input.moveY,
+        bufferedSwapAfterHurt.slot,
         frame,
         config,
         'swap_buffered_after_hurt_stun',
       );
       if (swapped !== null) {
-        const consumed = consumeInputBuffer(currentBuffer, 'swap');
+        const consumed = consumeInputBuffer(currentBuffer, bufferedSwapAfterHurt.action);
         if (swapped.event !== null) {
           events.push(swapped.event);
         }
@@ -498,24 +516,24 @@ export function stepPlayerStateMachine(
     if (currentPlayer.stateFrame < totalDashFrames) {
       currentPlayer = updateActiveDashPhase(currentPlayer, config);
 
-      // 衝刺（IDash／NormalDash）任何階段皆可被換位取消：
+      // 衝刺（IDash／NormalDash）任何階段皆可被指定槽位換位取消：
       // 立即結束衝刺、冷卻從取消當幀起算、保留當幀衝刺水平速度與獨立無敵幀，進入 Swap。
+      const bufferedSwapInDash = getBufferedSwapRequest(currentBuffer);
       if (
-        hasBufferedAction(currentBuffer, 'swap') &&
-        canStartSwap(currentPlayer, currentMarkers)
+        bufferedSwapInDash !== null &&
+        canStartSwap(currentPlayer, currentMarkers, bufferedSwapInDash.slot)
       ) {
         const cancelledDash = cancelDashForSwap(currentPlayer, inCombat, config);
         const swapped = tryStartSwap(
           cancelledDash,
           currentMarkers,
-          input.moveX,
-          input.moveY,
+          bufferedSwapInDash.slot,
           frame,
           config,
           'swap_cancel_dash',
         );
         if (swapped !== null) {
-          const consumed = consumeInputBuffer(currentBuffer, 'swap');
+          const consumed = consumeInputBuffer(currentBuffer, bufferedSwapInDash.action);
           if (swapped.event !== null) {
             events.push(swapped.event);
           }
@@ -560,19 +578,19 @@ export function stepPlayerStateMachine(
     );
 
     if (currentPlayer.stateFrame >= totalMeleeFrames) {
-      // 後搖結束當幀若緩衝內有換位且可發動，依優先序（換位 > 平 A）優先於預約連段
-      if (currentPlayer.melee.comboQueued && hasBufferedAction(currentBuffer, 'swap')) {
+      // 後搖結束當幀若緩衝內有專屬槽位換位且可發動，依優先序（換位 > 平 A）優先於預約連段
+      const bufferedSwapAtMeleeEnd = getBufferedSwapRequest(currentBuffer);
+      if (currentPlayer.melee.comboQueued && bufferedSwapAtMeleeEnd !== null) {
         const swapped = tryStartSwap(
           currentPlayer,
           currentMarkers,
-          input.moveX,
-          input.moveY,
+          bufferedSwapAtMeleeEnd.slot,
           frame,
           config,
           'swap_cancel_melee',
         );
         if (swapped !== null) {
-          const consumed = consumeInputBuffer(currentBuffer, 'swap');
+          const consumed = consumeInputBuffer(currentBuffer, bufferedSwapAtMeleeEnd.action);
           if (swapped.event !== null) {
             events.push(swapped.event);
           }
@@ -669,18 +687,18 @@ export function stepPlayerStateMachine(
 
       // 僅後搖階段允許換位取消、衝刺取消或預約接續下一段連段（起手／判定中不可取消，輸入留存於 6F 緩衝）
       if (canCancelMeleeWithSwap(nextPhase)) {
-        if (hasBufferedAction(currentBuffer, 'swap')) {
+        const bufferedSwapInMelee = getBufferedSwapRequest(currentBuffer);
+        if (bufferedSwapInMelee !== null) {
           const swapped = tryStartSwap(
             currentPlayer,
             currentMarkers,
-            input.moveX,
-            input.moveY,
+            bufferedSwapInMelee.slot,
             frame,
             config,
             'swap_cancel_melee',
           );
           if (swapped !== null) {
-            const consumed = consumeInputBuffer(currentBuffer, 'swap');
+            const consumed = consumeInputBuffer(currentBuffer, bufferedSwapInMelee.action);
             if (swapped.event !== null) {
               events.push(swapped.event);
             }
@@ -783,18 +801,18 @@ export function stepPlayerStateMachine(
     } else {
       // 後搖期間允許換位取消或衝刺取消（優先序：換位 > 衝刺）；已放置的紀錄點維持保留
       if (canCancelPlaceMarkerRecovery(currentPlayer, config)) {
-        if (hasBufferedAction(currentBuffer, 'swap')) {
+        const bufferedSwapInPlace = getBufferedSwapRequest(currentBuffer);
+        if (bufferedSwapInPlace !== null) {
           const swapped = tryStartSwap(
             currentPlayer,
             currentMarkers,
-            input.moveX,
-            input.moveY,
+            bufferedSwapInPlace.slot,
             frame,
             config,
             'swap_cancel_place_marker',
           );
           if (swapped !== null) {
-            const consumed = consumeInputBuffer(currentBuffer, 'swap');
+            const consumed = consumeInputBuffer(currentBuffer, bufferedSwapInPlace.action);
             if (swapped.event !== null) {
               events.push(swapped.event);
             }
@@ -861,20 +879,20 @@ export function stepPlayerStateMachine(
     };
   }
 
-  // 4. Idle／Run／Air 狀態消費單格輸入緩衝與獨立按鍵動作（同幀優先序：換位 > 衝刺 > 跳 > 平 A）
-  // 4a. 換位緩衝（4F 換位核心：方向選點、8F 間隔、凍結速度與暫停重力，GDD 第 2.2、10.5 節）
-  if (hasBufferedAction(currentBuffer, 'swap')) {
+  // 4. Idle／Run／Air 狀態消費單格輸入緩衝與獨立按鍵動作（同幀優先序：換位 #1 > 換位 #2 > 衝刺 > 跳 > 平 A）
+  // 4a. 專屬槽位換位緩衝（4F 換位核心：固定槽位選點、共用 8F 間隔、凍結速度與暫停重力，GDD v0.12 第 2.2、10.5 節）
+  const bufferedSwapBasic = getBufferedSwapRequest(currentBuffer);
+  if (bufferedSwapBasic !== null) {
     const swapped = tryStartSwap(
       currentPlayer,
       currentMarkers,
-      input.moveX,
-      input.moveY,
+      bufferedSwapBasic.slot,
       frame,
       config,
       'swap',
     );
     if (swapped !== null) {
-      const consumed = consumeInputBuffer(currentBuffer, 'swap');
+      const consumed = consumeInputBuffer(currentBuffer, bufferedSwapBasic.action);
       if (swapped.event !== null) {
         events.push(swapped.event);
       }

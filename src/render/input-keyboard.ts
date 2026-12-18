@@ -7,7 +7,7 @@
 
 import { INPUT_BITS, type InputMask } from '../sim/input';
 
-/** 按鍵代碼對應的輸入位元（GDD 第 10.6 節按鍵表）。 */
+/** 按鍵代碼對應的輸入位元（GDD v0.12 第 10.6 節按鍵表）。 */
 const KEY_TO_BIT: Readonly<Record<string, number>> = {
   KeyA: INPUT_BITS.LEFT,
   KeyD: INPUT_BITS.RIGHT,
@@ -24,7 +24,10 @@ const KEY_TO_BIT: Readonly<Record<string, number>> = {
   KeyL: INPUT_BITS.DASH,
   KeyJ: INPUT_BITS.ATTACK,
   KeyU: INPUT_BITS.PLACE_MARKER,
-  KeyI: INPUT_BITS.SWAP,
+  KeyI: INPUT_BITS.SWAP_1,
+  Digit1: INPUT_BITS.SWAP_1,
+  KeyO: INPUT_BITS.SWAP_2,
+  Digit2: INPUT_BITS.SWAP_2,
   KeyR: INPUT_BITS.RESET,
 };
 

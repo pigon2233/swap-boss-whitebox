@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildMarkerRenderDescriptors,
   drawSceneFrame,
-  MARKER_VISUAL_COLORS,
+  MARKER_SLOT_COLORS,
 } from '../src/render/scene';
 import { parseTunablesJson, type TunablesConfig } from '../src/sim/config';
 import { divFloor, pxToFixed } from '../src/sim/fixed';
@@ -17,10 +17,13 @@ import { hashSimState } from '../src/sim/hash';
 import { INPUT_BITS, INPUT_MASK_NONE, type InputMask } from '../src/sim/input';
 import { extractStateTransitions, formatStateTransitionLines } from '../src/sim/log';
 import {
+  applyMarkerSwapExchange,
   createMarkerPoint,
   getPlayerMarkerFootPosition,
   INITIAL_MARKER_ID,
   isPlaceMarkerReady,
+  placeMarkerInFixedSlot,
+  removeMarkerById,
 } from '../src/sim/marker';
 import { createInitialSimState, resetWhiteboxState, type SimState } from '../src/sim/state';
 import { step, type StepOptions } from '../src/sim/step';
@@ -111,6 +114,7 @@ describe('放置紀錄點基礎規則：按下當幀生成、腳下座標、uses
     expect(run.states[0].markers).toEqual([
       {
         id: 1,
+        slot: 1,
         x: expectedFootX,
         y: expectedFootY,
         usesLeft: goldenConfig.marker.usesLeft,
@@ -190,14 +194,15 @@ describe('場上上限 2 個與 FIFO 移除最舊點（不論剩餘次數，GDD 
     // 脫戰方便快速連放測試 FIFO 行為
     let state: SimState = { ...base, inCombat: false };
 
-    // 1. 放第 1 個點（id = 1）
+    // 1. 放第 1 個點（id = 1，固定槽位 #1）
     state = step(state, INPUT_BITS.PLACE_MARKER, goldenConfig, { world }).state;
     const marker1Pos = { x: state.markers[0].x, y: state.markers[0].y };
     expect(state.markers).toHaveLength(1);
     expect(state.markers[0].id).toBe(1);
+    expect(state.markers[0].slot).toBe(1);
     expect(state.markers[0].usesLeft).toBe(2);
 
-    // 2. 等後搖結束並往右移動一段距離，放第 2 個點（id = 2）
+    // 2. 等後搖結束並往右移動一段距離，放第 2 個點（id = 2，固定槽位 #2）
     state = runFrames(
       state,
       [...Array<InputMask>(15).fill(INPUT_MASK_NONE), ...Array<InputMask>(10).fill(INPUT_BITS.RIGHT)],
@@ -207,7 +212,9 @@ describe('場上上限 2 個與 FIFO 移除最舊點（不論剩餘次數，GDD 
     state = step(state, INPUT_BITS.PLACE_MARKER, goldenConfig, { world }).state;
     expect(state.markers).toHaveLength(2);
     expect(state.markers[0].id).toBe(1);
+    expect(state.markers[0].slot).toBe(1);
     expect(state.markers[1].id).toBe(2);
+    expect(state.markers[1].slot).toBe(2);
     const marker2Pos = { x: state.markers[1].x, y: state.markers[1].y };
     expect(marker2Pos.x).toBeGreaterThan(marker1Pos.x);
 
@@ -221,6 +228,7 @@ describe('場上上限 2 個與 FIFO 移除最舊點（不論剩餘次數，GDD 
           state.markers[0].y,
           2,
           state.markers[0].placedFrame,
+          1,
         ),
         createMarkerPoint(
           state.markers[1].id,
@@ -228,6 +236,7 @@ describe('場上上限 2 個與 FIFO 移除最舊點（不論剩餘次數，GDD 
           state.markers[1].y,
           1,
           state.markers[1].placedFrame,
+          2,
         ),
       ],
     };
@@ -242,16 +251,89 @@ describe('場上上限 2 個與 FIFO 移除最舊點（不論剩餘次數，GDD 
     const expectedMarker3Foot = getPlayerMarkerFootPosition(state.player);
     state = step(state, INPUT_BITS.PLACE_MARKER, goldenConfig, { world }).state;
 
-    // 嚴格 FIFO：移除最舊的 id = 1（儘管其 usesLeft = 2 較多），留下 [id = 2 (usesLeft = 1), id = 3 (usesLeft = 2)]
+    // 嚴格 FIFO：移除最舊的 id = 1（#1），新點 id = 3 沿用被覆蓋的 #1 槽位；未動的 id = 2 絕不改號（維持 #2）！
     expect(state.markers).toHaveLength(goldenConfig.marker.maxCount);
     expect(state.markers[0].id).toBe(2);
+    expect(state.markers[0].slot).toBe(2);
     expect(state.markers[0].x).toBe(marker2Pos.x);
     expect(state.markers[0].y).toBe(marker2Pos.y);
     expect(state.markers[0].usesLeft).toBe(1);
     expect(state.markers[1].id).toBe(3);
+    expect(state.markers[1].slot).toBe(1);
     expect(state.markers[1].x).toBe(expectedMarker3Foot.x);
     expect(state.markers[1].y).toBe(expectedMarker3Foot.y);
     expect(state.markers[1].usesLeft).toBe(goldenConfig.marker.usesLeft);
+  });
+
+  it('T-11F 固定雙槽位防錯亂：連續 FIFO 覆蓋交替沿用原槽位、同幀比 id、耗盡與抹點清除絕不改號', () => {
+    const y = pxToFixed(550);
+
+    // 1. 空場放點 → #1；再放點 → #2；第 3 顆覆蓋最舊 (#1) 沿用 #1（#2 不變）；第 4 顆覆蓋最舊 (#2) 沿用 #2（#1 不變）
+    const p1 = placeMarkerInFixedSlot([], 1, pxToFixed(100), y, 2, 10, 2);
+    expect(p1.placedMarker.slot).toBe(1);
+    expect(p1.removed).toEqual([]);
+
+    const p2 = placeMarkerInFixedSlot(p1.markers, 2, pxToFixed(200), y, 2, 20, 2);
+    expect(p2.placedMarker.slot).toBe(2);
+    expect(p2.markers.map((m) => [m.id, m.slot])).toEqual([
+      [1, 1],
+      [2, 2],
+    ]);
+
+    const p3 = placeMarkerInFixedSlot(p2.markers, 3, pxToFixed(300), y, 2, 30, 2);
+    expect(p3.removed.map((m) => [m.id, m.slot])).toEqual([[1, 1]]);
+    expect(p3.placedMarker.slot).toBe(1);
+    expect(p3.markers.map((m) => [m.id, m.slot])).toEqual([
+      [2, 2],
+      [3, 1],
+    ]);
+
+    const p4 = placeMarkerInFixedSlot(p3.markers, 4, pxToFixed(400), y, 2, 40, 2);
+    expect(p4.removed.map((m) => [m.id, m.slot])).toEqual([[2, 2]]);
+    expect(p4.placedMarker.slot).toBe(2);
+    expect(p4.markers.map((m) => [m.id, m.slot])).toEqual([
+      [3, 1],
+      [4, 2],
+    ]);
+
+    // 2. 同幀放置（placedFrame 相同）比 id 較小者較早：id=5(#2) 早於 id=6(#1) → 覆蓋 id=5 並沿用 #2，id=6 維持 #1
+    const sameFrameMarkers = [
+      createMarkerPoint(6, pxToFixed(600), y, 2, 50, 1),
+      createMarkerPoint(5, pxToFixed(500), y, 2, 50, 2),
+    ];
+    const pTie = placeMarkerInFixedSlot(sameFrameMarkers, 7, pxToFixed(700), y, 2, 60, 2);
+    expect(pTie.removed.map((m) => [m.id, m.slot])).toEqual([[5, 2]]);
+    expect(pTie.placedMarker.slot).toBe(2);
+    expect(pTie.markers.map((m) => [m.id, m.slot])).toEqual([
+      [6, 1],
+      [7, 2],
+    ]);
+
+    // 3. #1 耗盡消失（usesLeft 1 -> 0）：只移除 #1，#2 絕不改號成 #1；再放新點補入空出的 #1 槽位
+    const oneUseEach = [
+      createMarkerPoint(10, pxToFixed(100), y, 1, 70, 1),
+      createMarkerPoint(11, pxToFixed(200), y, 2, 80, 2),
+    ];
+    const exhausted1 = applyMarkerSwapExchange(oneUseEach, 10, pxToFixed(150), y);
+    expect(exhausted1.destroyed).toBe(true);
+    expect(exhausted1.markers.map((m) => [m.id, m.slot])).toEqual([[11, 2]]);
+
+    const refill1 = placeMarkerInFixedSlot(exhausted1.markers, 12, pxToFixed(250), y, 2, 90, 2);
+    expect(refill1.placedMarker.slot).toBe(1);
+    expect(refill1.markers.map((m) => [m.id, m.slot])).toEqual([
+      [11, 2],
+      [12, 1],
+    ]);
+
+    // 4. 模擬 Boss 抹點清除 #2：只移除 #2，#1 絕不改號；再放新點補入 #2
+    const erased2 = removeMarkerById(refill1.markers, 11);
+    expect(erased2.map((m) => [m.id, m.slot])).toEqual([[12, 1]]);
+    const refill2 = placeMarkerInFixedSlot(erased2, 13, pxToFixed(350), y, 2, 100, 2);
+    expect(refill2.placedMarker.slot).toBe(2);
+    expect(refill2.markers.map((m) => [m.id, m.slot])).toEqual([
+      [12, 1],
+      [13, 2],
+    ]);
   });
 });
 
@@ -616,8 +698,8 @@ describe('渲染層唯讀顯示紀錄點位置與剩餘次數（src/render/scene
       ...base,
       nextMarkerId: 3,
       markers: [
-        createMarkerPoint(1, pxToFixed(300), floorTopY, 2, 10),
-        createMarkerPoint(2, pxToFixed(600), floorTopY, 1, 25),
+        createMarkerPoint(1, pxToFixed(300), floorTopY, 2, 10, 1),
+        createMarkerPoint(2, pxToFixed(600), floorTopY, 1, 25, 2),
       ],
     };
 
@@ -625,22 +707,26 @@ describe('渲染層唯讀顯示紀錄點位置與剩餘次數（src/render/scene
     const frozenWorld = deepFreeze(structuredClone(world));
     const hashBefore = hashSimState(frozenState);
 
-    // 1. 驗證唯讀描述資料
+    // 1. 驗證唯讀描述資料（含固定槽位 #1/#2 標註與高對比區分色）
     const descriptors = buildMarkerRenderDescriptors(frozenState, frozenWorld, 1200, 600);
     expect(descriptors).toHaveLength(2);
     expect(descriptors[0].id).toBe(1);
+    expect(descriptors[0].slot).toBe(1);
     expect(descriptors[0].usesLeft).toBe(2);
-    expect(descriptors[0].label).toBe('2');
+    expect(descriptors[0].label).toBe('#1 ×2');
+    expect(descriptors[0].fillStyle).toBe(MARKER_SLOT_COLORS[1].fill);
     expect(descriptors[0].anchorX).toBe(300);
     expect(descriptors[0].anchorY).toBe(550);
 
     expect(descriptors[1].id).toBe(2);
+    expect(descriptors[1].slot).toBe(2);
     expect(descriptors[1].usesLeft).toBe(1);
-    expect(descriptors[1].label).toBe('1');
+    expect(descriptors[1].label).toBe('#2 ×1');
+    expect(descriptors[1].fillStyle).toBe(MARKER_SLOT_COLORS[2].fill);
     expect(descriptors[1].anchorX).toBe(600);
     expect(descriptors[1].anchorY).toBe(550);
 
-    // 2. 以 mock CanvasRenderingContext2D 驗證 drawSceneFrame 實際繪製紀錄點方塊與剩餘次數文字
+    // 2. 以 mock CanvasRenderingContext2D 驗證 drawSceneFrame 實際繪製雙槽高對比方塊與 #1/#2 標註文字
     const drawnTexts: Array<{ text: string; x: number; y: number; fillStyle: string }> = [];
     const filledRectColors: string[] = [];
     const mockCtxState = {
@@ -664,11 +750,15 @@ describe('渲染層唯讀顯示紀錄點位置與剩餘次數（src/render/scene
 
     drawSceneFrame(mockCtx, frozenState, frozenWorld, 1200, 600);
 
-    // 有繪製紀錄點填色與兩個紀錄點的剩餘次數文字 '2' 與 '1'
-    expect(filledRectColors).toContain(MARKER_VISUAL_COLORS.fill);
-    expect(drawnTexts.map((t) => t.text)).toEqual(['2', '1']);
-    expect(drawnTexts[0].x).toBe(descriptors[0].labelX);
-    expect(drawnTexts[1].x).toBe(descriptors[1].labelX);
+    // 有繪製 #1 亮青與 #2 亮紫羅蘭填色，以及兩個紀錄點的 '#1 ×2' 與 '#2 ×1' 標註文字
+    expect(filledRectColors).toContain(MARKER_SLOT_COLORS[1].fill);
+    expect(filledRectColors).toContain(MARKER_SLOT_COLORS[2].fill);
+    const label1 = drawnTexts.find((t) => t.text === '#1 ×2');
+    const label2 = drawnTexts.find((t) => t.text === '#2 ×1');
+    expect(label1).toBeDefined();
+    expect(label2).toBeDefined();
+    expect(label1?.x).toBe(descriptors[0].labelX);
+    expect(label2?.x).toBe(descriptors[1].labelX);
 
     // 狀態未被回寫（深度凍結未拋錯且雜湊完全一致）
     expect(hashSimState(frozenState)).toBe(hashBefore);

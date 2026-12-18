@@ -897,7 +897,7 @@ describe('v0.10 平 A 邊走邊打時的換位取消限制不變（GDD 第 2.1�
 
     const masks = Array<InputMask>(MELEE_RECOVERY_START + 1).fill(INPUT_BITS.RIGHT);
     masks[0] = INPUT_BITS.RIGHT | INPUT_BITS.ATTACK;
-    masks[swapFrame] = INPUT_BITS.RIGHT | INPUT_BITS.SWAP;
+    masks[swapFrame] = INPUT_BITS.RIGHT | INPUT_BITS.SWAP_1;
 
     let s = withMarker;
     const states: SimState[] = [];
@@ -912,7 +912,7 @@ describe('v0.10 平 A 邊走邊打時的換位取消限制不變（GDD 第 2.1�
     for (let i = swapFrame; i < MELEE_RECOVERY_START; i++) {
       expect(states[i].player.state).toBe('MeleeAttack');
       expect(states[i].player.melee.phase === 'startup' || states[i].player.melee.phase === 'active').toBe(true);
-      expect(states[i].inputBuffer.action).toBe('swap');
+      expect(states[i].inputBuffer.action).toBe('swap1');
       // 期間照常向右移動
       expect(states[i].player.vx).toBeGreaterThan(0);
     }
@@ -936,13 +936,13 @@ describe('v0.10 平 A 邊走邊打時的換位取消限制不變（GDD 第 2.1�
     const masks = Array<InputMask>(MELEE_RECOVERY_START + 1).fill(INPUT_BITS.JUMP);
     masks[0] = INPUT_BITS.ATTACK;
     masks[1] = INPUT_BITS.JUMP;
-    masks[swapFrame] = INPUT_BITS.JUMP | INPUT_BITS.SWAP;
+    masks[swapFrame] = INPUT_BITS.JUMP | INPUT_BITS.SWAP_1;
     const run = runMeleeSequence(withMarker, masks, goldenConfig, world);
 
     expect(run.states[1].player.onGround).toBe(false);
     expect(run.states[1].player.state).toBe('MeleeAttack');
     expect(run.states[swapFrame].player.state).toBe('MeleeAttack');
-    expect(run.states[swapFrame].inputBuffer.action).toBe('swap');
+    expect(run.states[swapFrame].inputBuffer.action).toBe('swap1');
     expect(run.states[MELEE_RECOVERY_START].player.state).toBe('Swap');
   });
 });

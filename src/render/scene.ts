@@ -7,7 +7,9 @@ import defaultTunables from '../../config/tunables.json';
 import type { TunablesConfig } from '../sim/config';
 import { isIDashReady } from '../sim/dash';
 import { divFloor, maxInt } from '../sim/fixed';
+import type { MarkerSlot } from '../sim/marker';
 import type { SimState } from '../sim/state';
+import { selectSwapTargetMarkerBySlot } from '../sim/swap';
 import type { WorldData } from '../sim/world';
 import {
   computeClampedCameraViewport,
@@ -81,17 +83,66 @@ export const SCENE_THEME_COLORS = {
   wallOutline: '#475569',
 } as const;
 
-/** T-09 紀錄點視覺色票（深色背景高對比，保留匯出相容性）。 */
+/** T-11F 固定雙槽位紀錄點高對比色票（#1 亮青、#2 亮紫羅蘭，避開 Boss 預兆紅／琥珀色）。 */
+export const MARKER_SLOT_COLORS = {
+  1: {
+    fill: '#22d3ee',
+    outline: '#67e8f9',
+    anchorFill: '#ecfeff',
+    labelColor: '#67e8f9',
+  },
+  2: {
+    fill: '#c084fc',
+    outline: '#e879f9',
+    anchorFill: '#fae8ff',
+    labelColor: '#e879f9',
+  },
+} as const;
+
+/** T-09 紀錄點視覺色票（保留匯出相容性；實繪依槽位讀取 MARKER_SLOT_COLORS）。 */
 export const MARKER_VISUAL_COLORS = {
-  /** 紀錄點主體色塊：亮紫色。 */
-  fill: '#ab47bc',
-  /** 紀錄點外框色。 */
-  outline: '#e1bee7',
+  /** 紀錄點預設主體色塊（#1 亮青）。 */
+  fill: MARKER_SLOT_COLORS[1].fill,
+  /** 紀錄點預設外框色。 */
+  outline: MARKER_SLOT_COLORS[1].outline,
   /** 紀錄點腳底精確錨點標記色。 */
-  anchorFill: '#f3e5f5',
-  /** 紀錄點剩餘次數（usesLeft）文字色。 */
+  anchorFill: MARKER_SLOT_COLORS[1].anchorFill,
+  /** 紀錄點剩餘次數文字色。 */
   labelColor: '#f8fafc',
 } as const;
+
+/** T-11F 角落雙槽 HUD 視覺色票與操作圖例文字。 */
+export const HUD_VISUAL_COLORS = {
+  panelFill: 'rgba(15, 23, 42, 0.82)',
+  panelBorder: '#334155',
+  slotEmptyFill: 'rgba(30, 41, 59, 0.72)',
+  slotEmptyBorder: '#475569',
+  slotEmptyText: '#94a3b8',
+  slot1ActiveFill: 'rgba(34, 211, 238, 0.16)',
+  slot2ActiveFill: 'rgba(192, 132, 252, 0.16)',
+  legendText: '#cbd5e1',
+} as const;
+
+/** T-11F 簡明操作圖例。 */
+export const HUD_LEGEND_TEXT = 'U 放點｜I/1 傳#1｜O/2 傳#2';
+
+/** HUD 面板幾何結構常數（畫布螢幕像素）。 */
+const HUD_PANEL_X = 12;
+const HUD_PANEL_Y = 12;
+const HUD_PANEL_WIDTH = 284;
+const HUD_PANEL_HEIGHT = 58;
+const HUD_PADDING = 8;
+const HUD_SLOT_GAP = 8;
+const HUD_SLOT_WIDTH = 130;
+const HUD_SLOT_HEIGHT = 24;
+const HUD_SLOT_FONT = 'bold 13px monospace';
+const HUD_LEGEND_FONT = '12px monospace';
+const HUD_LEGEND_OFFSET_Y = 46;
+
+/** 依紀錄點固定槽位取得對應高對比色票。 */
+function getMarkerSlotColors(slot: MarkerSlot) {
+  return slot === 1 ? MARKER_SLOT_COLORS[1] : MARKER_SLOT_COLORS[2];
+}
 
 /** T-10 4F 換位傳送視覺色票（明確區分第 1–2 幀原位與第 3–4 幀目標點，GDD 第 2.2、9.4 節）。 */
 export const SWAP_VISUAL_COLORS = {
@@ -231,11 +282,16 @@ function createOverviewViewport(
   );
 }
 
-/** 單一紀錄點於畫布上的唯讀渲染描述（由 SimState.markers 純函式推導）。 */
+/** 單一紀錄點於畫布上的唯讀渲染描述（由 SimState.markers 純函式推導，含固定槽位與色票）。 */
 export interface MarkerRenderDescriptor {
   readonly id: number;
+  readonly slot: MarkerSlot;
   readonly usesLeft: number;
   readonly label: string;
+  readonly fillStyle: string;
+  readonly strokeStyle: string;
+  readonly anchorFill: string;
+  readonly labelColor: string;
   readonly anchorX: number;
   readonly anchorY: number;
   readonly x: number;
@@ -244,6 +300,24 @@ export interface MarkerRenderDescriptor {
   readonly height: number;
   readonly labelX: number;
   readonly labelY: number;
+}
+
+/** 角落雙槽 HUD 單一槽位唯讀描述。 */
+export interface MarkerSlotHudEntry {
+  readonly slot: MarkerSlot;
+  readonly keyHint: string;
+  readonly active: boolean;
+  readonly usesLeft: number;
+  readonly text: string;
+  readonly fillStyle: string;
+  readonly borderStyle: string;
+  readonly textColor: string;
+}
+
+/** 角落雙槽 HUD 完整唯讀描述（純讀取 SimState.markers）。 */
+export interface MarkerHudDescriptor {
+  readonly slots: readonly [MarkerSlotHudEntry, MarkerSlotHudEntry];
+  readonly legendText: string;
 }
 
 /** 單一地形實心矩形於畫布上的唯讀渲染描述。 */
@@ -427,14 +501,20 @@ export function buildMarkerRenderDescriptors(
   const descriptors: MarkerRenderDescriptor[] = [];
   for (let i = 0; i < state.markers.length; i++) {
     const marker = state.markers[i];
+    const palette = getMarkerSlotColors(marker.slot);
     const anchor = fixedPointToScreen(marker.x, marker.y, activeViewport);
     const x = anchor.x - halfWidth;
     const y = anchor.y - boxHeight;
 
     descriptors.push({
       id: marker.id,
+      slot: marker.slot,
       usesLeft: marker.usesLeft,
-      label: String(marker.usesLeft),
+      label: `#${marker.slot} ×${marker.usesLeft}`,
+      fillStyle: palette.fill,
+      strokeStyle: palette.outline,
+      anchorFill: palette.anchorFill,
+      labelColor: palette.labelColor,
       anchorX: anchor.x,
       anchorY: anchor.y,
       x,
@@ -449,7 +529,7 @@ export function buildMarkerRenderDescriptors(
   return descriptors;
 }
 
-/** 繪製場上全部紀錄點與各自的剩餘次數（唯讀讀取 state.markers，絕不回寫）。 */
+/** 繪製場上全部紀錄點與各自的固定槽位標註／剩餘次數（唯讀讀取 state.markers，絕不回寫）。 */
 function drawMarkers(
   ctx: CanvasRenderingContext2D,
   state: SimState,
@@ -478,14 +558,14 @@ function drawMarkers(
   for (let i = 0; i < descriptors.length; i++) {
     const d = descriptors[i];
 
-    // 紀錄點主體色塊
-    ctx.fillStyle = MARKER_VISUAL_COLORS.fill;
-    ctx.strokeStyle = MARKER_VISUAL_COLORS.outline;
+    // 紀錄點主體色塊（#1 亮青、#2 亮紫羅蘭）
+    ctx.fillStyle = d.fillStyle;
+    ctx.strokeStyle = d.strokeStyle;
     ctx.fillRect(d.x, d.y, d.width, d.height);
     ctx.strokeRect(d.x, d.y, d.width, d.height);
 
     // 腳下精確錨點小方塊
-    ctx.fillStyle = MARKER_VISUAL_COLORS.anchorFill;
+    ctx.fillStyle = d.anchorFill;
     ctx.fillRect(
       d.anchorX - anchorHalf,
       d.anchorY - anchorHalf,
@@ -493,10 +573,107 @@ function drawMarkers(
       MARKER_ANCHOR_SIZE_PX,
     );
 
-    // 顯示該紀錄點剩餘次數（usesLeft）
-    ctx.fillStyle = MARKER_VISUAL_COLORS.labelColor;
+    // 顯示該紀錄點槽位編號與剩餘次數（例如 #1 ×2、#2 ×1）
+    ctx.fillStyle = d.labelColor;
     ctx.fillText(d.label, d.labelX, d.labelY);
   }
+}
+
+/**
+ * 依當前 SimState 推導左上角雙槽 HUD 與操作圖例描述（純函式，唯讀不回寫）。
+ */
+export function buildMarkerHudDescriptor(state: SimState): MarkerHudDescriptor {
+  const slot1Marker = selectSwapTargetMarkerBySlot(state.markers, 1);
+  const slot2Marker = selectSwapTargetMarkerBySlot(state.markers, 2);
+
+  const slot1Entry: MarkerSlotHudEntry =
+    slot1Marker !== null
+      ? {
+          slot: 1,
+          keyHint: 'I',
+          active: true,
+          usesLeft: slot1Marker.usesLeft,
+          text: `#1 [I] ×${slot1Marker.usesLeft}`,
+          fillStyle: HUD_VISUAL_COLORS.slot1ActiveFill,
+          borderStyle: MARKER_SLOT_COLORS[1].fill,
+          textColor: MARKER_SLOT_COLORS[1].outline,
+        }
+      : {
+          slot: 1,
+          keyHint: 'I',
+          active: false,
+          usesLeft: 0,
+          text: '#1 [I] 空',
+          fillStyle: HUD_VISUAL_COLORS.slotEmptyFill,
+          borderStyle: HUD_VISUAL_COLORS.slotEmptyBorder,
+          textColor: HUD_VISUAL_COLORS.slotEmptyText,
+        };
+
+  const slot2Entry: MarkerSlotHudEntry =
+    slot2Marker !== null
+      ? {
+          slot: 2,
+          keyHint: 'O',
+          active: true,
+          usesLeft: slot2Marker.usesLeft,
+          text: `#2 [O] ×${slot2Marker.usesLeft}`,
+          fillStyle: HUD_VISUAL_COLORS.slot2ActiveFill,
+          borderStyle: MARKER_SLOT_COLORS[2].fill,
+          textColor: MARKER_SLOT_COLORS[2].outline,
+        }
+      : {
+          slot: 2,
+          keyHint: 'O',
+          active: false,
+          usesLeft: 0,
+          text: '#2 [O] 空',
+          fillStyle: HUD_VISUAL_COLORS.slotEmptyFill,
+          borderStyle: HUD_VISUAL_COLORS.slotEmptyBorder,
+          textColor: HUD_VISUAL_COLORS.slotEmptyText,
+        };
+
+  return {
+    slots: [slot1Entry, slot2Entry],
+    legendText: HUD_LEGEND_TEXT,
+  };
+}
+
+/** 繪製左上角固定雙槽即時狀態 HUD 與操作圖例（螢幕空間，嚴格唯讀不回寫狀態）。 */
+function drawMarkerHud(ctx: CanvasRenderingContext2D, state: SimState): void {
+  const hud = buildMarkerHudDescriptor(state);
+
+  // 背景底板
+  ctx.lineWidth = 1;
+  ctx.fillStyle = HUD_VISUAL_COLORS.panelFill;
+  ctx.strokeStyle = HUD_VISUAL_COLORS.panelBorder;
+  ctx.fillRect(HUD_PANEL_X, HUD_PANEL_Y, HUD_PANEL_WIDTH, HUD_PANEL_HEIGHT);
+  ctx.strokeRect(HUD_PANEL_X, HUD_PANEL_Y, HUD_PANEL_WIDTH, HUD_PANEL_HEIGHT);
+
+  // 兩顆固定槽位狀態卡（#1 [I]、#2 [O]）
+  ctx.font = HUD_SLOT_FONT;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let i = 0; i < hud.slots.length; i++) {
+    const entry = hud.slots[i];
+    const slotX = HUD_PANEL_X + HUD_PADDING + i * (HUD_SLOT_WIDTH + HUD_SLOT_GAP);
+    const slotY = HUD_PANEL_Y + HUD_PADDING;
+
+    ctx.lineWidth = entry.active ? OUTLINE_LINE_WIDTH : 1;
+    ctx.fillStyle = entry.fillStyle;
+    ctx.strokeStyle = entry.borderStyle;
+    ctx.fillRect(slotX, slotY, HUD_SLOT_WIDTH, HUD_SLOT_HEIGHT);
+    ctx.strokeRect(slotX, slotY, HUD_SLOT_WIDTH, HUD_SLOT_HEIGHT);
+
+    ctx.fillStyle = entry.textColor;
+    ctx.fillText(entry.text, slotX + divFloor(HUD_SLOT_WIDTH, 2), slotY + divFloor(HUD_SLOT_HEIGHT, 2));
+  }
+
+  // 簡明操作圖例
+  ctx.font = HUD_LEGEND_FONT;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = HUD_VISUAL_COLORS.legendText;
+  ctx.fillText(hud.legendText, HUD_PANEL_X + HUD_PADDING, HUD_PANEL_Y + HUD_LEGEND_OFFSET_Y);
 }
 
 /** 4F 換位傳送於畫布上的唯讀渲染描述（區分第 1–2 幀原位與第 3–4 幀目標點，並提供連線與幽靈框）。 */
@@ -774,6 +951,7 @@ export function createSceneRenderer(
       drawDarkBackgroundAndGrid(ctx, world, canvasWidth, canvasHeight, viewport);
       drawHighContrastTerrain(ctx, world, canvasWidth, canvasHeight, viewport);
       drawCombatVisuals(ctx, state, world, canvasWidth, canvasHeight, viewport, feedbackState);
+      drawMarkerHud(ctx, state);
     },
 
     getVisualSnapshot(): RendererVisualSnapshot {
@@ -825,6 +1003,7 @@ export function drawSceneFrame(
   drawDarkBackgroundAndGrid(ctx, world, width, height, viewport);
   drawHighContrastTerrain(ctx, world, width, height, viewport);
   drawCombatVisuals(ctx, state, world, width, height, viewport, null);
+  drawMarkerHud(ctx, state);
   return viewport;
 }
 

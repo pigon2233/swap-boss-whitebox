@@ -17,16 +17,21 @@ import {
   SWAP_FOLD_DURATIONS,
 } from '../src/render/feedback';
 import {
+  buildMarkerHudDescriptor,
+  buildMarkerRenderDescriptors,
   buildTerrainRenderDescriptors,
   createSceneRenderer,
   DEFAULT_CAMERA_ZOOM_PERCENT,
   drawSceneFrame,
+  HUD_LEGEND_TEXT,
+  MARKER_SLOT_COLORS,
   SCENE_THEME_COLORS,
 } from '../src/render/scene';
 import { parseTunablesJson, type TunablesConfig } from '../src/sim/config';
 import { pxToFixed } from '../src/sim/fixed';
 import { hashSimState } from '../src/sim/hash';
 import { INPUT_BITS, INPUT_MASK_NONE } from '../src/sim/input';
+import { createMarkerPoint } from '../src/sim/marker';
 import { createInitialSimState, type SimState } from '../src/sim/state';
 import { step } from '../src/sim/step';
 import { createRoomFromConfig, type WorldData } from '../src/sim/world';
@@ -68,20 +73,29 @@ interface ArcCall {
   readonly lineWidth: number;
 }
 
+interface TextCall {
+  readonly text: string;
+  readonly x: number;
+  readonly y: number;
+  readonly fillStyle: string;
+}
+
 interface FakeCanvasBundle {
   readonly canvas: HTMLCanvasElement;
   readonly ctx: CanvasRenderingContext2D;
   readonly rectCalls: RectCall[];
   readonly lineCalls: LineCall[];
   readonly arcCalls: ArcCall[];
+  readonly textCalls: TextCall[];
   clearCalls(): void;
 }
 
-/** 建立可記錄矩形、線段與弧線呼叫的假 Canvas 與 2D 上下文（零 DOM 依賴）。 */
+/** 建立可記錄矩形、線段、弧線與文字呼叫的假 Canvas 與 2D 上下文（零 DOM 依賴）。 */
 function createFakeCanvas(width = CANVAS_WIDTH, height = CANVAS_HEIGHT): FakeCanvasBundle {
   const rectCalls: RectCall[] = [];
   const lineCalls: LineCall[] = [];
   const arcCalls: ArcCall[] = [];
+  const textCalls: TextCall[] = [];
 
   let pathSegments: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
   let pendingArcs: Array<{
@@ -125,8 +139,8 @@ function createFakeCanvas(width = CANVAS_WIDTH, height = CANVAS_HEIGHT): FakeCan
         lineWidth: fakeCtx.lineWidth,
       });
     },
-    fillText(): void {
-      // 記錄不影響本測試重點，保留無錯介面
+    fillText(text: string, x: number, y: number): void {
+      textCalls.push({ text, x, y, fillStyle: fakeCtx.fillStyle });
     },
     beginPath(): void {
       pathSegments = [];
@@ -181,10 +195,12 @@ function createFakeCanvas(width = CANVAS_WIDTH, height = CANVAS_HEIGHT): FakeCan
     rectCalls,
     lineCalls,
     arcCalls,
+    textCalls,
     clearCalls(): void {
       rectCalls.length = 0;
       lineCalls.length = 0;
       arcCalls.length = 0;
+      textCalls.length = 0;
     },
   };
 }
@@ -466,7 +482,7 @@ describe('T-11C 原創換位向視覺回饋（定向拉扯微震、換位空間�
 
     // 3. 發動換位：F1（原位受擊框，收縮對焦框高亮原位、向左拉扯 4px）
     bundle.clearCalls();
-    state = step(state, INPUT_BITS.SWAP, config, { world }).state;
+    state = step(state, INPUT_BITS.SWAP_1, config, { world }).state;
     expect(state.player.state).toBe('Swap');
     expect(state.player.swap.movedToTarget).toBe(false);
 
@@ -611,7 +627,7 @@ describe('T-11C 原創換位向視覺回饋（定向拉扯微震、換位空間�
         INPUT_BITS.ATTACK,
         INPUT_MASK_NONE,
         INPUT_MASK_NONE,
-        INPUT_BITS.SWAP,
+        INPUT_BITS.SWAP_1,
         INPUT_MASK_NONE,
         INPUT_MASK_NONE,
         INPUT_MASK_NONE,
@@ -671,7 +687,7 @@ describe('T-11D 白盒重置（R）與對焦框收縮回歸', () => {
   it('換位中與換位後任一幀按 R：殘影、光束、微震立即清空，鏡頭直接對齊出生點', () => {
     for (let swapFrames = 1; swapFrames <= 7; swapFrames++) {
       const t = buildMidSwapRenderer();
-      t.advance(INPUT_BITS.SWAP);
+      t.advance(INPUT_BITS.SWAP_1);
       for (let i = 1; i < swapFrames; i++) t.advance(INPUT_MASK_NONE);
       expect(t.renderer.getVisualSnapshot().activeFoldBeams).toBe(1);
 
@@ -694,7 +710,7 @@ describe('T-11D 白盒重置（R）與對焦框收縮回歸', () => {
 
   it('同一畫面補跑多步、R 已放開時仍能辨識重置並清空換位殘留', () => {
     const t = buildMidSwapRenderer();
-    t.advance(INPUT_BITS.SWAP);
+    t.advance(INPUT_BITS.SWAP_1);
     let s = step(t.getState(), INPUT_BITS.RESET, t.config, { world: t.world }).state;
     s = step(s, INPUT_MASK_NONE, t.config, { world: t.world }).state;
     t.renderer.draw(s, t.world);
@@ -765,7 +781,7 @@ describe('T-11D 白盒重置（R）與對焦框收縮回歸', () => {
     const widths: number[] = [];
     for (let f = 1; f <= t.config.swap.teleportFrames; f++) {
       t.bundle.clearCalls();
-      t.advance(f === 1 ? INPUT_BITS.SWAP : INPUT_MASK_NONE);
+      t.advance(f === 1 ? INPUT_BITS.SWAP_1 : INPUT_MASK_NONE);
       const stroke = t.getState().player.swap.movedToTarget
         ? FEEDBACK_VISUAL_COLORS.focusTargetStroke
         : FEEDBACK_VISUAL_COLORS.focusOriginStroke;
@@ -777,5 +793,94 @@ describe('T-11D 白盒重置（R）與對焦框收縮回歸', () => {
     }
     expect(widths[0]).toBeGreaterThan(widths[1]);
     expect(widths[2]).toBeGreaterThan(widths[3]);
+  });
+});
+
+describe('T-11F 固定雙槽位高對比視覺與角落 HUD（src/render/scene.ts）', () => {
+  it('紀錄點依 #1（亮青）與 #2（亮紫羅蘭）高對比著色並標註 #1 ×N／#2 ×N，HUD 顯示雙槽狀態與操作圖例且絕不回寫狀態', () => {
+    const { config, world, state: initial } = buildInitial(pxToFixed(320));
+    const floorTopY = config.room.floor.y;
+    const bundle = createFakeCanvas();
+
+    // 1. 空場狀態：HUD 顯示兩個空槽與操作圖例
+    const emptyHud = buildMarkerHudDescriptor(initial);
+    expect(emptyHud.slots[0].text).toBe('#1 [I] 空');
+    expect(emptyHud.slots[0].active).toBe(false);
+    expect(emptyHud.slots[1].text).toBe('#2 [O] 空');
+    expect(emptyHud.slots[1].active).toBe(false);
+    expect(emptyHud.legendText).toBe('U 放點｜I/1 傳#1｜O/2 傳#2');
+    expect(HUD_LEGEND_TEXT).toBe('U 放點｜I/1 傳#1｜O/2 傳#2');
+
+    // 2. 雙槽皆放點（#1 ×2、#2 ×1）：驗證高對比槽位色票、#1/#2 標記、HUD 即時狀態與唯讀不回寫
+    const bothState: SimState = {
+      ...initial,
+      nextMarkerId: 3,
+      markers: [
+        createMarkerPoint(1, pxToFixed(360), floorTopY, 2, 10, 1),
+        createMarkerPoint(2, pxToFixed(580), floorTopY, 1, 20, 2),
+      ],
+    };
+    const frozenState = deepFreeze(structuredClone(bothState));
+    const frozenWorld = deepFreeze(structuredClone(world));
+    const hashBefore = hashSimState(frozenState);
+
+    const descriptors = buildMarkerRenderDescriptors(
+      frozenState,
+      frozenWorld,
+      CANVAS_WIDTH,
+      CANVAS_HEIGHT,
+    );
+    expect(descriptors).toHaveLength(2);
+    expect(descriptors[0]).toMatchObject({
+      slot: 1,
+      label: '#1 ×2',
+      fillStyle: '#22d3ee',
+      strokeStyle: '#67e8f9',
+    });
+    expect(descriptors[1]).toMatchObject({
+      slot: 2,
+      label: '#2 ×1',
+      fillStyle: '#c084fc',
+      strokeStyle: '#e879f9',
+    });
+
+    bundle.clearCalls();
+    drawSceneFrame(bundle.ctx, frozenState, frozenWorld, CANVAS_WIDTH, CANVAS_HEIGHT, { config });
+
+    // 場上 #1 與 #2 色塊皆以對應槽位高對比色繪製
+    expect(
+      bundle.rectCalls.some((c) => c.op === 'fillRect' && c.fillStyle === MARKER_SLOT_COLORS[1].fill),
+    ).toBe(true);
+    expect(
+      bundle.rectCalls.some((c) => c.op === 'fillRect' && c.fillStyle === MARKER_SLOT_COLORS[2].fill),
+    ).toBe(true);
+
+    // 場上標註與角落 HUD 文字皆完整繪製
+    const texts = bundle.textCalls.map((t) => t.text);
+    expect(texts).toContain('#1 ×2');
+    expect(texts).toContain('#2 ×1');
+    expect(texts).toContain('#1 [I] ×2');
+    expect(texts).toContain('#2 [O] ×1');
+    expect(texts).toContain('U 放點｜I/1 傳#1｜O/2 傳#2');
+
+    // 嚴格唯讀不回寫
+    expect(hashSimState(frozenState)).toBe(hashBefore);
+
+    // 3. 僅剩 #2（#1 耗盡後不改號）：HUD 顯示 #1 [I] 空、#2 [O] ×1，場上標記仍為 #2 ×1
+    const onlySlot2State: SimState = {
+      ...initial,
+      nextMarkerId: 3,
+      markers: [createMarkerPoint(2, pxToFixed(580), floorTopY, 1, 20, 2)],
+    };
+    const hudOnly2 = buildMarkerHudDescriptor(onlySlot2State);
+    expect(hudOnly2.slots[0].text).toBe('#1 [I] 空');
+    expect(hudOnly2.slots[1].text).toBe('#2 [O] ×1');
+    bundle.clearCalls();
+    drawSceneFrame(bundle.ctx, onlySlot2State, world, CANVAS_WIDTH, CANVAS_HEIGHT, { config });
+    const textsOnly2 = bundle.textCalls.map((t) => t.text);
+    expect(textsOnly2).toContain('#2 ×1');
+    expect(textsOnly2).toContain('#1 [I] 空');
+    expect(textsOnly2).toContain('#2 [O] ×1');
+    expect(textsOnly2).not.toContain('#1 ×1');
   });
 });

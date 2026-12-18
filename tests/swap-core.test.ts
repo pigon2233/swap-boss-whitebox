@@ -1,6 +1,6 @@
-// tests/swap-core.test.ts｜T-10 驗收測試：4F 換位核心（純整數方向選點、第 3 幀紀錄點移動、
-// 8 向 16px 推擠優先順序與上限、推擠失敗取消、速度保留與朝向不變、usesLeft 歸零銷毀、
-// 8F 成功換位間隔、第 1–2 幀原位／第 3–4 幀目標點受擊、Hazard 落點受傷延後硬直與擊退、
+// tests/swap-core.test.ts｜T-10／T-11F 驗收測試：4F 換位核心（專屬雙鍵固定槽位 #1/#2 選點、空槽 no-op、
+// 共用 8F 換位間隔、第 3 幀紀錄點移動、8 向 16px 推擠優先順序與上限、推擠失敗取消、速度保留與朝向不變、
+// usesLeft 歸零銷毀且另一點不改號、第 1–2 幀原位／第 3–4 幀目標點受擊、Hazard 落點受傷延後硬直與擊退、
 // 傳送中致命傷跑完 4F 後第 5 幀進 Dead，以及渲染層唯讀換位視覺提示）。
 
 import { describe, expect, it } from 'vitest';
@@ -24,8 +24,7 @@ import { createInitialSimState, type SimState } from '../src/sim/state';
 import { step } from '../src/sim/step';
 import {
   findSwapPushOutPosition,
-  isWithinSwapDirectionCone,
-  selectSwapTargetMarker,
+  selectSwapTargetMarkerBySlot,
   SWAP_PUSH_DIRECTIONS,
 } from '../src/sim/swap';
 import {
@@ -110,81 +109,110 @@ function deepFreeze<T>(obj: T): T {
   return obj;
 }
 
-describe('方向選點（純整數 45° 判定、取最近、同距取較新、無方向與無候選取最新，GDD 第 2.2、10.5 節）', () => {
-  it('純整數夾角公式精確判定 45° 邊界（包含恰好 45°，排除 > 45° 與反方向）', () => {
-    // 正右 D = (1, 0)
-    expect(isWithinSwapDirectionCone(1, 0, pxToFixed(100), 0)).toBe(true);
-    expect(isWithinSwapDirectionCone(1, 0, pxToFixed(100), pxToFixed(100))).toBe(true); // 精確 45°
-    expect(isWithinSwapDirectionCone(1, 0, pxToFixed(100), -pxToFixed(100))).toBe(true); // 精確 -45°
-    expect(isWithinSwapDirectionCone(1, 0, pxToFixed(100), pxToFixed(100) + 1)).toBe(false); // 略大於 45°
-    expect(isWithinSwapDirectionCone(1, 0, -pxToFixed(100), 0)).toBe(false); // 180° 反方向
-    expect(isWithinSwapDirectionCone(1, 0, 0, pxToFixed(100))).toBe(false); // 90° 垂直
-    expect(isWithinSwapDirectionCone(1, 0, 0, 0)).toBe(false); // 零向量
+describe('專屬雙鍵固定槽位換位（#1 與 #2、空槽 no-op、共用 8F 間隔、耗盡不改號，GDD v0.12 第 10.5 節）', () => {
+  it('selectSwapTargetMarkerBySlot 只選取對應槽位，該槽位為空回傳 null 絕不退回另一顆點', () => {
+    const y = pxToFixed(550);
+    const m1 = createMarkerPoint(1, pxToFixed(500), y, 2, 10, 1);
+    const m2 = createMarkerPoint(2, pxToFixed(800), y, 2, 20, 2);
 
-    // 斜向右上 D = (1, -1)（y 向下為正）
-    expect(isWithinSwapDirectionCone(1, -1, pxToFixed(100), -pxToFixed(100))).toBe(true); // 0°
-    expect(isWithinSwapDirectionCone(1, -1, pxToFixed(100), 0)).toBe(true); // 精確 45°（正右）
-    expect(isWithinSwapDirectionCone(1, -1, 0, -pxToFixed(100))).toBe(true); // 精確 45°（正上）
-    expect(isWithinSwapDirectionCone(1, -1, pxToFixed(100), 1)).toBe(false); // 略大於 45°
-    expect(isWithinSwapDirectionCone(1, -1, -pxToFixed(100), pxToFixed(100))).toBe(false); // 反方向
+    expect(selectSwapTargetMarkerBySlot([], 1)).toBeNull();
+    expect(selectSwapTargetMarkerBySlot([], 2)).toBeNull();
+    expect(selectSwapTargetMarkerBySlot([m1], 1)?.id).toBe(1);
+    expect(selectSwapTargetMarkerBySlot([m1], 2)).toBeNull();
+    expect(selectSwapTargetMarkerBySlot([m2], 1)).toBeNull();
+    expect(selectSwapTargetMarkerBySlot([m2], 2)?.id).toBe(2);
+    expect(selectSwapTargetMarkerBySlot([m1, m2], 1)?.id).toBe(1);
+    expect(selectSwapTargetMarkerBySlot([m1, m2], 2)?.id).toBe(2);
+    // 即使清單順序為 [#2, #1]，仍精準對應固定槽位
+    expect(selectSwapTargetMarkerBySlot([m2, m1], 1)?.id).toBe(1);
+    expect(selectSwapTargetMarkerBySlot([m2, m1], 2)?.id).toBe(2);
   });
 
-  it('場上無紀錄點時不可發動換位', () => {
-    const { world, spawnX, spawnY } = createSwapTestRoom();
+  it('空槽按對應換位鍵為嚴格 no-op：不進入 Swap、絕不傳送另一顆點、不消耗 8F 間隔', () => {
+    const { world, floorTopY, spawnX, spawnY } = createSwapTestRoom();
     const initial = createInitialSimState(goldenConfig, 1001, { x: spawnX, y: spawnY }, world);
 
-    expect(selectSwapTargetMarker(initial.player, [], 0, 0)).toBeNull();
+    // 1. 場上完全無點：SWAP_1 與 SWAP_2 皆為 no-op
+    const empty1 = step(initial, INPUT_BITS.SWAP_1, goldenConfig, { world }).state;
+    expect(empty1.player.state).toBe('Idle');
+    expect(empty1.player.x).toBe(spawnX);
+    expect(empty1.player.swap.intervalFrames).toBe(0);
 
-    const after = step(initial, INPUT_BITS.SWAP, goldenConfig, { world }).state;
-    expect(after.player.state).toBe('Idle');
-    expect(after.player.x).toBe(spawnX);
-    expect(after.player.y).toBe(spawnY);
-    expect(after.player.swap.intervalFrames).toBe(0);
+    const empty2 = step(initial, INPUT_BITS.SWAP_2, goldenConfig, { world }).state;
+    expect(empty2.player.state).toBe('Idle');
+    expect(empty2.player.x).toBe(spawnX);
+    expect(empty2.player.swap.intervalFrames).toBe(0);
+
+    // 2. 場上僅有 #1：按 SWAP_2 絕不退回傳送 #1，維持 Idle 且間隔為 0
+    const onlySlot1 = withMarkers(initial, [
+      createMarkerPoint(1, pxToFixed(700), floorTopY, 2, 1, 1),
+    ]);
+    const miss2 = step(onlySlot1, INPUT_BITS.SWAP_2, goldenConfig, { world }).state;
+    expect(miss2.player.state).toBe('Idle');
+    expect(miss2.player.x).toBe(spawnX);
+    expect(miss2.player.swap.intervalFrames).toBe(0);
+
+    // 3. 場上僅有 #2：按 SWAP_1 絕不退回傳送 #2，維持 Idle 且間隔為 0
+    const onlySlot2 = withMarkers(initial, [
+      createMarkerPoint(2, pxToFixed(800), floorTopY, 2, 2, 2),
+    ]);
+    const miss1 = step(onlySlot2, INPUT_BITS.SWAP_1, goldenConfig, { world }).state;
+    expect(miss1.player.state).toBe('Idle');
+    expect(miss1.player.x).toBe(spawnX);
+    expect(miss1.player.swap.intervalFrames).toBe(0);
   });
 
-  it('符合 45° 條件者取距離最近；同距離取較新；無方向或無候選時取最新放置的點', () => {
-    const { world, spawnX, spawnY } = createSwapTestRoom();
+  it('雙槽皆存在時：SWAP_1 只傳 #1、SWAP_2 只傳 #2（不受方向鍵影響），兩槽共用 8F 間隔且耗盡後另一槽絕不改號', () => {
+    const { world, floorTopY, spawnX, spawnY } = createSwapTestRoom();
     const initial = createInitialSimState(goldenConfig, 1002, { x: spawnX, y: spawnY }, world);
-    const foot = getPlayerMarkerFootPosition(initial.player);
+    const m1X = pxToFixed(150);
+    const m2X = pxToFixed(900);
+    const stateBoth = withMarkers(initial, [
+      createMarkerPoint(1, m1X, floorTopY, 1, 5, 1), // #1 僅剩 1 次
+      createMarkerPoint(2, m2X, floorTopY, 2, 10, 2), // #2 剩 2 次
+    ]);
 
-    // 1. 同方向（向右）兩點：較舊的點距離較近（80px），較新的點較遠（200px）→ 取最近（id = 1）
-    const nearOlder = createMarkerPoint(1, foot.x + pxToFixed(80), foot.y, 2, 10);
-    const farNewer = createMarkerPoint(2, foot.x + pxToFixed(200), foot.y, 2, 20);
-    expect(selectSwapTargetMarker(initial.player, [nearOlder, farNewer], 1, 0)?.id).toBe(1);
+    // 按住 RIGHT（指向右側 #2）但按 SWAP_1 → 依然精準傳送左側 #1！
+    let s = step(stateBoth, INPUT_BITS.RIGHT | INPUT_BITS.SWAP_1, goldenConfig, { world }).state;
+    expect(s.player.state).toBe('Swap');
+    expect(s.player.swap.targetMarkerId).toBe(1);
+    expect(s.player.swap.intervalFrames).toBe(7);
 
-    // 2. 無方向輸入（0, 0）→ 取最新放置的點（id = 2）
-    expect(selectSwapTargetMarker(initial.player, [nearOlder, farNewer], 0, 0)?.id).toBe(2);
+    // 跑完第 2..4 幀與第 5..7 幀（來到幀 7，共用間隔仍剩 1F）
+    for (let i = 0; i < 6; i++) {
+      s = step(s, INPUT_MASK_NONE, goldenConfig, { world }).state;
+    }
+    expect(s.frame).toBe(7);
+    expect(s.player.state).toBe('Idle');
+    expect(s.player.swap.intervalFrames).toBe(1);
+    // #1 已於第 3 幀耗盡消失，場上僅剩 #2 且 #2 絕不改號（slot 維持 2）！
+    expect(s.markers).toHaveLength(1);
+    expect(s.markers[0].id).toBe(2);
+    expect(s.markers[0].slot).toBe(2);
 
-    // 3. 方向指向無候選側（向左）→ 無符合 45° 候選，回退取最新放置的點（id = 2）
-    expect(selectSwapTargetMarker(initial.player, [nearOlder, farNewer], -1, 0)?.id).toBe(2);
+    // 幀 7 按住 LEFT（指向左方）＋ SWAP_2：受共用 8F 間隔阻擋（不進入 Swap，正常向左奔跑），寫入 swap2 緩衝（TTL=6），間隔歸 0
+    s = step(s, INPUT_BITS.LEFT | INPUT_BITS.SWAP_2, goldenConfig, { world }).state;
+    expect(s.frame).toBe(8);
+    expect(s.player.state).toBe('Run');
+    expect(s.player.swap.intervalFrames).toBe(0);
+    expect(s.inputBuffer.action).toBe('swap2');
 
-    // 4. 符合 45° 且距離完全相同（皆為 100px，分別在右上方與右下方）→ 取較新放置的點（id = 4）
-    const equalDistOlder = createMarkerPoint(
-      3,
-      foot.x + pxToFixed(80),
-      foot.y - pxToFixed(60),
-      2,
-      15,
-    );
-    const equalDistNewer = createMarkerPoint(
-      4,
-      foot.x + pxToFixed(80),
-      foot.y + pxToFixed(60),
-      2,
-      30,
-    );
-    expect(
-      selectSwapTargetMarker(initial.player, [equalDistOlder, equalDistNewer], 1, 0)?.id,
-    ).toBe(4);
-    // 反轉陣列順序結果仍為較新（id = 4）
-    expect(
-      selectSwapTargetMarker(initial.player, [equalDistNewer, equalDistOlder], 1, 0)?.id,
-    ).toBe(4);
+    // 幀 8（滿 8F 共用間隔）：緩衝中的 swap2 自動消耗並傳送至 #2！
+    s = step(s, INPUT_MASK_NONE, goldenConfig, { world }).state;
+    expect(s.player.state).toBe('Swap');
+    expect(s.player.swap.targetMarkerId).toBe(2);
+    expect(s.inputBuffer.action).toBeNull();
 
-    // 5. 斜向輸入（右上 1, -1）命中斜上點，排除右下方（> 45°）
-    expect(
-      selectSwapTargetMarker(initial.player, [equalDistOlder, equalDistNewer], 1, -1)?.id,
-    ).toBe(3);
+    // 驗證 #1 已消失時按 SWAP_1 必為 no-op（待本次換位與 8F 間隔結束後再按 SWAP_1）
+    for (let i = 0; i < 8; i++) {
+      s = step(s, INPUT_MASK_NONE, goldenConfig, { world }).state;
+    }
+    expect(s.player.swap.intervalFrames).toBe(0);
+    expect(s.markers).toHaveLength(1);
+    expect(s.markers[0].slot).toBe(2);
+    const afterMissSlot1 = step(s, INPUT_BITS.SWAP_1, goldenConfig, { world }).state;
+    expect(afterMissSlot1.player.state).not.toBe('Swap');
+    expect(afterMissSlot1.player.swap.intervalFrames).toBe(0);
   });
 });
 
@@ -202,7 +230,7 @@ describe('4F 傳送時間軸、第 3 幀紀錄點移動、usesLeft 消耗銷毀�
     let state = withMarkers(initial, [marker]);
 
     // 第 1 幀（按下換位）：進入 Swap，玩家留在原位，紀錄點不動，不給予無敵幀
-    const r1 = step(state, INPUT_BITS.SWAP, goldenConfig, { world });
+    const r1 = step(state, INPUT_BITS.SWAP_1, goldenConfig, { world });
     state = r1.state;
     expect(state.player.state).toBe('Swap');
     expect(state.player.stateFrame).toBe(1);
@@ -273,7 +301,7 @@ describe('4F 傳送時間軸、第 3 幀紀錄點移動、usesLeft 消耗銷毀�
     let state = withMarkers(initial, [marker]);
 
     // 幀 0：發動第 1 次換位（intervalFrames 8 -> 幀末 7）
-    state = step(state, INPUT_BITS.SWAP, goldenConfig, { world }).state;
+    state = step(state, INPUT_BITS.SWAP_1, goldenConfig, { world }).state;
     expect(state.frame).toBe(1);
     expect(state.player.state).toBe('Swap');
     expect(state.player.swap.intervalFrames).toBe(7);
@@ -289,11 +317,11 @@ describe('4F 傳送時間軸、第 3 幀紀錄點移動、usesLeft 消耗銷毀�
     expect(state.markers[0].usesLeft).toBe(1);
 
     // 模擬幀 7（距開始僅 7F）：按下換位仍受 8F 間隔阻擋，無法於幀 7 發動（進入 6F 緩衝）
-    state = step(state, INPUT_BITS.SWAP, goldenConfig, { world }).state;
+    state = step(state, INPUT_BITS.SWAP_1, goldenConfig, { world }).state;
     expect(state.frame).toBe(8);
     expect(state.player.state).toBe('Idle');
     expect(state.player.swap.intervalFrames).toBe(0);
-    expect(state.inputBuffer.action).toBe('swap');
+    expect(state.inputBuffer.action).toBe('swap1');
 
     // 模擬幀 8（距開始恰好 8F）：緩衝中的換位立即發動第 2 次換位！
     state = step(state, INPUT_MASK_NONE, goldenConfig, { world }).state;
@@ -354,7 +382,7 @@ describe('速度完整保留、暫停重力、朝向不變與依落點決定著�
     );
 
     // 按住 LEFT + SWAP 選左方的點：換位後朝向仍須維持 facing = 1
-    state = step(state, INPUT_BITS.LEFT | INPUT_BITS.SWAP, goldenConfig, { world }).state;
+    state = step(state, INPUT_BITS.LEFT | INPUT_BITS.SWAP_1, goldenConfig, { world }).state;
     expect(state.player.state).toBe('Swap');
     expect(state.player.x).toBe(startX);
     expect(state.player.y).toBe(startY);
@@ -414,7 +442,7 @@ describe('速度完整保留、暫停重力、朝向不變與依落點決定著�
       [createMarkerPoint(1, targetFootX, floorTopY, 2, 1)],
     );
 
-    state = step(state, INPUT_BITS.SWAP, goldenConfig, { world }).state;
+    state = step(state, INPUT_BITS.SWAP_1, goldenConfig, { world }).state;
     for (let i = 0; i < 3; i++) {
       state = step(state, INPUT_MASK_NONE, goldenConfig, { world }).state;
     }
@@ -716,8 +744,8 @@ describe('第 3 幀 8 向 16px 推擠順序、上限與推擠失敗取消（GDD 
     // 玩家在空中帶著 (vx=768, vy=-512)、朝向 facing=-1 發動換位
     const originX = pxToFixed(250);
     const originY = pxToFixed(320);
-    const blockedMarker = createMarkerPoint(1, pxToFixed(700), pxToFixed(450), 2, 10);
-    const safeMarker = createMarkerPoint(2, pxToFixed(150), pxToFixed(450), 2, 5);
+    const blockedMarker = createMarkerPoint(1, pxToFixed(700), pxToFixed(450), 2, 10, 1);
+    const safeMarker = createMarkerPoint(2, pxToFixed(150), pxToFixed(450), 2, 5, 2);
 
     let state: SimState = withMarkers(
       {
@@ -737,7 +765,7 @@ describe('第 3 幀 8 向 16px 推擠順序、上限與推擠失敗取消（GDD 
     );
 
     // 第 1 幀：發動換位（選中 blockedMarker）
-    state = step(state, INPUT_BITS.SWAP, goldenConfig, { world }).state;
+    state = step(state, INPUT_BITS.SWAP_1, goldenConfig, { world }).state;
     expect(state.player.state).toBe('Swap');
     expect(state.player.swap.targetMarkerId).toBe(1);
     expect(state.player.swap.intervalFrames).toBe(7);
@@ -774,8 +802,8 @@ describe('第 3 幀 8 向 16px 推擠順序、上限與推擠失敗取消（GDD 
       }),
     ]);
 
-    // 驗證不計入 8F 間隔：緊接著下一幀（第 4 幀）立刻可往左方安全點發動換位！
-    const nextSwap = step(state, INPUT_BITS.LEFT | INPUT_BITS.SWAP, goldenConfig, { world }).state;
+    // 驗證不計入 8F 間隔：緊接著下一幀（第 4 幀）立刻可按 SWAP_2 往 #2 安全點發動換位！
+    const nextSwap = step(state, INPUT_BITS.SWAP_2, goldenConfig, { world }).state;
     expect(nextSwap.player.state).toBe('Swap');
     expect(nextSwap.player.swap.targetMarkerId).toBe(2);
   });
@@ -796,7 +824,7 @@ describe('傳送中受擊、Hazard 落點受傷延後硬直擊退與傳送中致
     const hitAtOriginF4 = createFakeHitAt(spawnX, spawnY, 1, 9004);
 
     // 第 1 幀：攻擊打在目標點 → 未命中（玩家受擊框在原位）
-    state = step(state, INPUT_BITS.SWAP, goldenConfig, {
+    state = step(state, INPUT_BITS.SWAP_1, goldenConfig, {
       world,
       damageSources: [hitAtTargetF1],
     }).state;
@@ -848,7 +876,7 @@ describe('傳送中受擊、Hazard 落點受傷延後硬直擊退與傳送中致
     );
 
     // 第 1 幀原位受擊：立即扣血 5 -> 3，但維持 Swap、無硬直、無 65F 無敵
-    state = step(state, INPUT_BITS.SWAP, goldenConfig, {
+    state = step(state, INPUT_BITS.SWAP_1, goldenConfig, {
       world,
       damageSources: [originHit],
     }).state;
@@ -922,7 +950,7 @@ describe('傳送中受擊、Hazard 落點受傷延後硬直擊退與傳送中致
     );
 
     // 第 1–2 幀（玩家受擊框在原位）：不受 Hazard 傷害
-    state = step(state, INPUT_BITS.SWAP, goldenConfig, {
+    state = step(state, INPUT_BITS.SWAP_1, goldenConfig, {
       world,
       hazardZones: [hazardAtTarget],
     }).state;
@@ -1009,7 +1037,7 @@ describe('傳送中受擊、Hazard 落點受傷延後硬直擊退與傳送中致
     const initial = createInitialSimState(goldenConfig, 1011, { x: spawnX, y: spawnY }, world);
     let state = withMarkers(initial, [createMarkerPoint(1, targetFootX, floorTopY, 2, 1)]);
 
-    state = step(state, INPUT_BITS.SWAP, goldenConfig, { world, hazardZones: [hazardAbove] }).state;
+    state = step(state, INPUT_BITS.SWAP_1, goldenConfig, { world, hazardZones: [hazardAbove] }).state;
     state = step(state, INPUT_MASK_NONE, goldenConfig, { world, hazardZones: [hazardAbove] }).state;
 
     // 第 3 幀：推擠避開實心（往 N 推 4px），不避開 Hazard，因此落入 Hazard 並受傷
@@ -1036,8 +1064,8 @@ describe('傳送中受擊、Hazard 落點受傷延後硬直擊退與傳送中致
     const { world, floorTopY, spawnX, spawnY } = createSwapTestRoom();
     const initial = createInitialSimState(goldenConfig, 1012, { x: spawnX, y: spawnY }, world);
     const targetFootX = pxToFixed(700);
-    const otherMarker = createMarkerPoint(2, pxToFixed(500), floorTopY, 2, 1);
-    const targetMarker = createMarkerPoint(1, targetFootX, floorTopY, 2, 5);
+    const otherMarker = createMarkerPoint(2, pxToFixed(500), floorTopY, 2, 1, 2);
+    const targetMarker = createMarkerPoint(1, targetFootX, floorTopY, 2, 5, 1);
 
     let state = withMarkers(
       {
@@ -1053,7 +1081,7 @@ describe('傳送中受擊、Hazard 落點受傷延後硬直擊退與傳送中致
     const fatalOriginHit = createFakeHitAt(spawnX, spawnY, 2, 8001);
 
     // 第 1 幀原位吃致命傷（HP 2 -> 0）：不立刻進 Dead，仍跑完 4F，紀錄點尚未因死亡清空
-    state = step(state, INPUT_BITS.SWAP, goldenConfig, {
+    state = step(state, INPUT_BITS.SWAP_1, goldenConfig, {
       world,
       damageSources: [fatalOriginHit],
     }).state;
@@ -1109,7 +1137,7 @@ describe('傳送中受擊、Hazard 落點受傷延後硬直擊退與傳送中致
     );
 
     const originHit = createFakeHitAt(spawnX, spawnY, 2, 8101);
-    state = step(state, INPUT_BITS.SWAP, goldenConfig, {
+    state = step(state, INPUT_BITS.SWAP_1, goldenConfig, {
       world,
       damageSources: [originHit],
     }).state;
@@ -1130,7 +1158,7 @@ describe('渲染層唯讀換位視覺區分（src/render/scene.ts）', () => {
     expect(buildSwapRenderDescriptor(state, world, 1200, 600)).toBeNull();
 
     // 第 1 幀（原位階段）
-    state = step(state, INPUT_BITS.SWAP, goldenConfig, { world }).state;
+    state = step(state, INPUT_BITS.SWAP_1, goldenConfig, { world }).state;
     const frozenF1 = deepFreeze(structuredClone(state));
     const frozenWorld = deepFreeze(structuredClone(world));
     const hashF1Before = hashSimState(frozenF1);
@@ -1223,7 +1251,7 @@ describe('參數驅動與純函式確定性驗證', () => {
       let s = deepFreeze(structuredClone(base));
       const hashes: string[] = [];
       const inputs = [
-        INPUT_BITS.SWAP,
+        INPUT_BITS.SWAP_1,
         INPUT_MASK_NONE,
         INPUT_MASK_NONE,
         INPUT_MASK_NONE,
@@ -1246,7 +1274,7 @@ describe('參數驅動與純函式確定性驗證', () => {
     // 確認 teleportFrames=6：第 1..6 幀仍在 Swap，第 7 幀退出回 Idle
     let probe = base;
     for (let f = 1; f <= 6; f++) {
-      probe = step(probe, f === 1 ? INPUT_BITS.SWAP : INPUT_MASK_NONE, customConfig, { world }).state;
+      probe = step(probe, f === 1 ? INPUT_BITS.SWAP_1 : INPUT_MASK_NONE, customConfig, { world }).state;
       expect(probe.player.state).toBe('Swap');
       // splitFrames=3：第 1..3 幀在原位，第 4 幀才移到目標點
       expect(probe.player.swap.movedToTarget).toBe(f >= 4);

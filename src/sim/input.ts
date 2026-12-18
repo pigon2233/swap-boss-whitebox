@@ -2,7 +2,7 @@
 
 import { assertSafeInteger } from './fixed';
 
-/** 每幀輸入位元遮罩旗標常數（左右上下、jump、dash、attack、place_marker、swap、reset）。 */
+/** 每幀輸入位元遮罩旗標常數（左右上下、jump、dash、attack、place_marker、swap1、reset、swap2）。 */
 export const INPUT_BITS = {
   LEFT: 1 << 0,
   RIGHT: 1 << 1,
@@ -12,8 +12,9 @@ export const INPUT_BITS = {
   DASH: 1 << 5,
   ATTACK: 1 << 6,
   PLACE_MARKER: 1 << 7,
-  SWAP: 1 << 8,
+  SWAP_1: 1 << 8,
   RESET: 1 << 9,
+  SWAP_2: 1 << 10,
 } as const;
 
 export type InputBit = (typeof INPUT_BITS)[keyof typeof INPUT_BITS];
@@ -34,8 +35,9 @@ export const INPUT_MASK_ALL: InputMask =
   INPUT_BITS.DASH |
   INPUT_BITS.ATTACK |
   INPUT_BITS.PLACE_MARKER |
-  INPUT_BITS.SWAP |
-  INPUT_BITS.RESET;
+  INPUT_BITS.SWAP_1 |
+  INPUT_BITS.RESET |
+  INPUT_BITS.SWAP_2;
 
 /** 可讀性輸入旗標物件，用於建構測試或外部輸入轉遮罩。 */
 export interface InputFlags {
@@ -47,7 +49,8 @@ export interface InputFlags {
   readonly dash?: boolean;
   readonly attack?: boolean;
   readonly placeMarker?: boolean;
-  readonly swap?: boolean;
+  readonly swap1?: boolean;
+  readonly swap2?: boolean;
   readonly reset?: boolean;
 }
 
@@ -84,7 +87,8 @@ export function createInputMask(flags: InputFlags): InputMask {
   if (flags.dash) mask |= INPUT_BITS.DASH;
   if (flags.attack) mask |= INPUT_BITS.ATTACK;
   if (flags.placeMarker) mask |= INPUT_BITS.PLACE_MARKER;
-  if (flags.swap) mask |= INPUT_BITS.SWAP;
+  if (flags.swap1) mask |= INPUT_BITS.SWAP_1;
+  if (flags.swap2) mask |= INPUT_BITS.SWAP_2;
   if (flags.reset) mask |= INPUT_BITS.RESET;
   return mask;
 }

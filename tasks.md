@@ -135,17 +135,19 @@
 - 依賴：T-11D
 - 狀態：- [x] 完成
 
-### T-11F　雙紀錄點方向選點修正與即時換位目標預覽
+### T-11F　專屬雙鍵固定槽位換位（#1 與 #2）
 - 指派：agy（Antigravity 主力）
-- 允許檔案：`src/sim/swap.ts`、`src/sim/player.ts`（若需要）、`src/render/scene.ts`、`src/render/feedback.ts`（若需要）、`src/main.ts`、`tests/swap-core.test.ts`、`tests/render-scene.test.ts`、`tasks.md`、`logs/T-11F.md`
+- 允許檔案：`src/sim/input.ts`、`src/sim/buffer.ts`、`src/sim/state.ts`、`src/sim/marker.ts`、`src/sim/swap.ts`、`src/sim/player.ts`、`src/sim/hash.ts`、`src/render/input-keyboard.ts`、`src/render/scene.ts`、`tests/**`、`docs/gdd.md`、`tasks.md`、`logs/T-11F.md`
 - 做什麼：
-  1. 修正 `src/sim/swap.ts` 的雙紀錄點方向選點邏輯：原實作限制 45° 錐角且錐內只取最近點、錐外退回最新點，導致兩點同側或偏軸（如高台與地面點）時玩家按任何方向都選不到另一顆點。改為：只要玩家有按任何方向輸入（WASD／方向鍵 8 向向量 `D`），就對場上所有紀錄點以純整數 BigInt 比較 `cos(θ) = (D·M)/(|D|·|M|)`（正點積 > 零點積 > 負點積；同號時以 `dot_A² × |M_B|²` vs `dot_B² × |M_A|²` 交叉相乘比較，絕不使用浮點數與三角函式），選出最符合指向的點（同角度取較近、同距離取較新）；無方向輸入時才選最新點。
-  2. 匯出純函式 `selectSwapTargetMarkerFromMask(state, inputMask)` 供渲染層唯讀查詢，並在 `src/main.ts` 將當前 `heldMask` 傳入 `renderer.draw(state, world, heldMask)`（可選參數預設 0，維持既有介面相容）。
-  3. 於 `src/render/scene.ts` 繪製「即時換位目標預覽」：場上有紀錄點時，對目前會被選中的目標點繪製明顯的高亮目標對焦框、編號／目標標記，並從玩家中心往目標點繪製細虛線指引；按住方向鍵切換目標時高亮立即切換，嚴禁回寫模擬狀態與使用 `Math.random`。
-  4. 補齊 `tests/swap-core.test.ts`（涵蓋左右兩側、同側一地一高台、上下高台、斜向輸入、站在其中一點上往另一點按方向、無方向輸入等案例）與 `tests/render-scene.test.ts`（驗證目標預覽正確繪製且不回寫狀態）。
-- 驗收方式：`npm run typecheck && npm run test && npm run build` 100% 通過；`src/sim/` 禁用 API 與浮點字面值掃描為 0；`src/render/` 零 `Math.random`。
+  1. **輸入遮罩與按鍵（`src/sim/input.ts`、`src/render/input-keyboard.ts`）**：`INPUT_BITS` 改為雙獨立換位位元 `SWAP_1: 1 << 8`、`SWAP_2: 1 << 10`（保留 `RESET: 1 << 9`），`InputFlags` 改為 `swap1?`／`swap2?`；鍵盤綁定 `KeyI`／`Digit1` → `SWAP_1`、`KeyO`／`Digit2` → `SWAP_2`，其餘按鍵維持不變無衝突。
+  2. **單格 6F 輸入緩衝（`src/sim/buffer.ts`）**：`BufferedAction` 改為 `'swap1' | 'swap2' | 'dash' | 'jump' | 'attack'`，同幀優先序固定為 `['swap1', 'swap2', 'dash', 'jump', 'attack']`，`BUFFERED_ACTION_IDS` 全整數編碼並納入雜湊。
+  3. **固定雙槽位規則（`src/sim/state.ts`、`src/sim/marker.ts`、`src/sim/hash.ts`）**：定義 `MarkerSlot = 1 | 2`，`MarkerPoint` 新增必填欄位 `slot: MarkerSlot`；放點時優先填 #1 空槽、次填 #2 空槽、兩槽皆滿時 FIFO 覆蓋較早放置的點（依 `placedFrame`，同幀比 `id`）並沿用被覆蓋那顆的 `slot`，另一顆未動的點絕不改號；某點 `usesLeft === 0` 耗盡或被清除時只移除該點，另一顆點絕不改號；將 `marker.slot` 納入 `hashSimState` 與 `tests/replay.test.ts` 全欄位雜湊涵蓋測試。
+  4. **專屬槽位換位（`src/sim/swap.ts`、`src/sim/player.ts`）**：新增純函式 `selectSwapTargetMarkerBySlot(markers, slot)`，只傳送指定槽位（空槽直接無效 no-op，絕不退回另一顆點、不進入 Swap、不耗換位間隔）；兩槽共用 8F `swapIntervalFrames`，既有取消表、4F 受擊框拆分、16px 8 向推擠、6F 緩衝與 Hitstop 互動規則完全維持。
+  5. **渲染視覺與 HUD（`src/render/scene.ts`）**：場上紀錄點以高對比區分色繪製（`#1` 亮青 `#22d3ee`/`#67e8f9`、`#2` 亮紫羅蘭 `#c084fc`/`#e879f9`）並直接標註 `#1 ×N`／`#2 ×N`；角落 HUD 顯示兩槽狀態（`#1 [I]`、`#2 [O]` 剩餘次數或 `空`）與操作圖例（`U 放點｜I/1 傳#1｜O/2 傳#2`）；嚴格唯讀、零 `Math.random`、零回寫 `SimState`。
+  6. **文件、測試與黃金重播**：更新 `docs/gdd.md` 至 v0.12、更新並補齊所有相關測試、執行 `npm run golden:update` 同步黃金基準並驗證雙次重播 100% 確定性、撰寫 `logs/T-11F.md`。
+- 驗收方式：`npm run typecheck && npm run test && npm run build` 100% 通過；`src/sim/` 禁用 API 與浮點字面值掃描為 0；`src/render/` 零 `Math.random`；黃金重播兩次完全一致。
 - 依賴：T-11E
-- 狀態：[ ] 待做
+- 狀態：- [x] 完成
 
 ---
 

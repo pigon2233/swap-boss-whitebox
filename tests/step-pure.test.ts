@@ -67,7 +67,7 @@ describe('step 純函式與不可變性（step.ts）', () => {
       INPUT_BITS.RIGHT | INPUT_BITS.JUMP,
       INPUT_BITS.RIGHT | INPUT_BITS.JUMP,
       INPUT_BITS.DASH,
-      INPUT_BITS.SWAP | INPUT_BITS.ATTACK,
+      INPUT_BITS.SWAP_1 | INPUT_BITS.ATTACK,
       INPUT_MASK_NONE,
       INPUT_BITS.ATTACK,
     ];
@@ -145,7 +145,7 @@ describe('step 純函式與不可變性（step.ts）', () => {
     };
     const frozen = deepFreeze(structuredClone(withInvuln));
 
-    const res = step(frozen, INPUT_BITS.SWAP, goldenConfig, {
+    const res = step(frozen, INPUT_BITS.SWAP_1, goldenConfig, {
       hooks: {
         onStateMachine: (ctx) => {
           const transitioned = transitionPlayerState(

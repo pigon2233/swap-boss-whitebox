@@ -149,11 +149,12 @@ export function hashSimState(state: SimState): string {
   writer.writeInt(state.spawn.x, 'state.spawn.x');
   writer.writeInt(state.spawn.y, 'state.spawn.y');
 
-  // 2b. 場上紀錄點清單（T-09：先寫長度再逐筆寫入全部欄位，防止邊界碰撞）
+  // 2b. 場上紀錄點清單（T-09／T-11F：先寫長度再逐筆寫入全部欄位含固定槽位 slot，防止邊界碰撞）
   writer.writeInt(state.markers.length, 'state.markers.length');
   for (let i = 0; i < state.markers.length; i++) {
     const m = state.markers[i];
     writer.writeInt(m.id, `state.markers[${i}].id`);
+    writer.writeInt(m.slot, `state.markers[${i}].slot`);
     writer.writeInt(m.x, `state.markers[${i}].x`);
     writer.writeInt(m.y, `state.markers[${i}].y`);
     writer.writeInt(m.usesLeft, `state.markers[${i}].usesLeft`);
