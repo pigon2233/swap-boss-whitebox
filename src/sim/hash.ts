@@ -124,8 +124,9 @@ export function hashSimState(state: SimState): string {
 
   const writer = new Fnv1a64Writer();
 
-  // 1. 頂層幀號、RNG 狀態與輸入相關欄位（固定順序）
+  // 1. 頂層幀號、頓幀計數、RNG 狀態與輸入相關欄位（固定順序）
   writer.writeInt(state.frame, 'state.frame');
+  writer.writeInt(state.hitstopFrames, 'state.hitstopFrames');
   writer.writeInt(state.rng.seed, 'state.rng.seed');
   writer.writeInt(state.rng.state, 'state.rng.state');
   writer.writeInt(state.prevInputMask, 'state.prevInputMask');

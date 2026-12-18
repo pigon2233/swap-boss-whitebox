@@ -81,68 +81,71 @@ function runFrames(
 }
 
 describe('衝刺階段、速度模型、位移 180px／160px 與結束速度截斷（GDD 第 3、10.3 節）', () => {
-  it('無敵衝刺（IDash）：1F 啟動(0) ＋ 12F 持續(3840) ＋ 2F 後搖(0)，位移精確 180px，結束當幀速度截斷為 +1024／vy=0，次幀恢復減速與重力', () => {
+  it('無敵衝刺（IDash）：依設定啟動(0) ＋ 持續(3840) ＋ 後搖(0)，位移精確 180px，結束當幀速度截斷為 +endSpeedCap／vy=0，次幀恢復減速與重力', () => {
     const { world, spawnX } = createDashTestWorld();
-    // 放於空中驗證全程暫停重力（vy = 0）與次幀恢復重力
     const startY = pxToFixed(250);
     const initial = createInitialSimState(goldenConfig, 101, { x: spawnX, y: startY }, world);
+    const { startupFrames, activeFrames, recoveryFrames, speed, cooldownFrames } =
+      goldenConfig.dash.iDash;
+    const totalDashFrames = startupFrames + activeFrames + recoveryFrames;
 
-    // 幀 0 按衝刺（無左右輸入 → 朝目前朝向 +1），之後無輸入跑 17 幀（共 18 幀）
-    const masks: InputMask[] = [INPUT_BITS.DASH, ...Array<InputMask>(17).fill(INPUT_MASK_NONE)];
+    // 幀 0 按衝刺（無左右輸入 → 朝目前朝向 +1），之後無輸入跑滿衝刺＋2 幀
+    const masks: InputMask[] = [
+      INPUT_BITS.DASH,
+      ...Array<InputMask>(totalDashFrames + 2).fill(INPUT_MASK_NONE),
+    ];
     const run = runFrames(initial, masks, goldenConfig, world);
 
-    // 幀 0（啟動 1F）：速度 0，未移動，尚在 startup
-    expect(run.states[0].player.state).toBe('IDash');
-    expect(run.states[0].player.dash.phase).toBe('startup');
-    expect(run.states[0].player.vx).toBe(0);
-    expect(run.states[0].player.vy).toBe(0);
-    expect(run.states[0].player.x).toBe(spawnX);
-    expect(run.states[0].player.y).toBe(startY);
-    expect(run.states[0].player.dash.iDashCooldownFrames).toBe(0);
-
-    // 幀 1..12（持續 12F）：每幀以 3840 單位/幀（15px）水平移動，暫停重力
-    for (let f = 1; f <= 12; f++) {
+    // 啟動階段（0..startupFrames-1）：速度 0，未移動
+    for (let f = 0; f < startupFrames; f++) {
       expect(run.states[f].player.state).toBe('IDash');
-      expect(run.states[f].player.dash.phase).toBe('active');
-      expect(run.states[f].player.vx).toBe(goldenConfig.dash.iDash.speed);
+      expect(run.states[f].player.dash.phase).toBe('startup');
+      expect(run.states[f].player.vx).toBe(0);
       expect(run.states[f].player.vy).toBe(0);
+      expect(run.states[f].player.x).toBe(spawnX);
       expect(run.states[f].player.y).toBe(startY);
-      expect(run.states[f].player.x).toBe(spawnX + goldenConfig.dash.iDash.speed * f);
-      // 衝刺尚未結束前冷卻尚未起算
       expect(run.states[f].player.dash.iDashCooldownFrames).toBe(0);
     }
 
-    // 幀 13..14（後搖 2F）：速度為 0，總位移精確 180px（46080 定點單位），重力仍暫停
-    expect(run.states[13].player.state).toBe('IDash');
-    expect(run.states[13].player.dash.phase).toBe('recovery');
-    expect(run.states[13].player.vx).toBe(0);
-    expect(run.states[14].player.state).toBe('IDash');
-    expect(run.states[14].player.dash.phase).toBe('recovery');
-    expect(run.states[14].player.vx).toBe(0);
-    expect(run.states[14].player.x - spawnX).toBe(pxToFixed(180));
-    expect(run.states[14].player.y).toBe(startY);
-    expect(run.states[14].player.dash.iDashCooldownFrames).toBe(0);
+    // 持續階段（startupFrames..startupFrames+activeFrames-1）：每幀以 speed 水平移動，暫停重力
+    for (let k = 1; k <= activeFrames; k++) {
+      const f = startupFrames + k - 1;
+      expect(run.states[f].player.state).toBe('IDash');
+      expect(run.states[f].player.dash.phase).toBe('active');
+      expect(run.states[f].player.vx).toBe(speed);
+      expect(run.states[f].player.vy).toBe(0);
+      expect(run.states[f].player.y).toBe(startY);
+      expect(run.states[f].player.x).toBe(spawnX + speed * k);
+      expect(run.states[f].player.dash.iDashCooldownFrames).toBe(0);
+    }
 
-    // 幀 15（衝刺結束當幀）：退出 IDash → Air，水平速度截斷為 +1024，vy = 0，冷卻從本幀起算（150 -> 149）
-    expect(run.states[15].player.state).toBe('Air');
-    expect(run.states[15].player.dash.phase).toBe('none');
-    expect(run.states[15].player.vx).toBe(goldenConfig.dash.endSpeedCap);
-    expect(run.states[15].player.vy).toBe(0);
-    expect(run.states[15].player.dash.iDashCooldownFrames).toBe(
-      goldenConfig.dash.iDash.cooldownFrames - 1,
-    );
+    // 後搖階段（startupFrames+activeFrames..totalDashFrames-1）：速度為 0，總位移精確 180px
+    for (let f = startupFrames + activeFrames; f < totalDashFrames; f++) {
+      expect(run.states[f].player.state).toBe('IDash');
+      expect(run.states[f].player.dash.phase).toBe('recovery');
+      expect(run.states[f].player.vx).toBe(0);
+      expect(run.states[f].player.x - spawnX).toBe(speed * activeFrames);
+      expect(run.states[f].player.y).toBe(startY);
+      expect(run.states[f].player.dash.iDashCooldownFrames).toBe(0);
+    }
 
-    // 幀 16（結束後次幀）：恢復重力（vy = +64）與空中減速（vx = 1024 - 32 = 992）
-    expect(run.states[16].player.vy).toBe(goldenConfig.player.move.gravity);
-    expect(run.states[16].player.vx).toBe(
+    // 結束當幀（索引 totalDashFrames）：退出 IDash → Air，速度截斷為 +endSpeedCap，vy = 0，冷卻起算
+    expect(run.states[totalDashFrames].player.state).toBe('Air');
+    expect(run.states[totalDashFrames].player.dash.phase).toBe('none');
+    expect(run.states[totalDashFrames].player.vx).toBe(goldenConfig.dash.endSpeedCap);
+    expect(run.states[totalDashFrames].player.vy).toBe(0);
+    expect(run.states[totalDashFrames].player.dash.iDashCooldownFrames).toBe(cooldownFrames - 1);
+
+    // 結束後次幀（索引 totalDashFrames + 1）：恢復重力與空中減速
+    expect(run.states[totalDashFrames + 1].player.vy).toBe(goldenConfig.player.move.gravity);
+    expect(run.states[totalDashFrames + 1].player.vx).toBe(
       goldenConfig.dash.endSpeedCap - goldenConfig.player.move.airDecel,
     );
   });
 
-  it('一般衝刺（NormalDash）：1F 啟動(0) ＋ 10F 持續(4096) ＋ 2F 後搖(0)，向左衝刺位移精確 -160px，結束當幀速度截斷為 -1024／vy=0', () => {
+  it('一般衝刺（NormalDash）：依設定啟動(0) ＋ 持續(4096) ＋ 後搖(0)，向左衝刺位移精確 -160px，結束當幀速度截斷為 -endSpeedCap／vy=0', () => {
     const { world, spawnY } = createDashTestWorld();
     const base = createInitialSimState(goldenConfig, 102, { x: pxToFixed(600), y: spawnY }, world);
-    // 設定戰鬥中無敵衝刺冷卻中，確保按下衝刺鍵發動 NormalDash
     const onCooldown: SimState = {
       ...base,
       inCombat: true,
@@ -154,44 +157,49 @@ describe('衝刺階段、速度模型、位移 180px／160px 與結束速度截�
         },
       },
     };
+    const { startupFrames, activeFrames, recoveryFrames, speed, cooldownFrames } =
+      goldenConfig.dash.normalDash;
+    const totalDashFrames = startupFrames + activeFrames + recoveryFrames;
 
-    // 幀 0 按左＋衝刺（方向鍵覆蓋目前朝向），之後無輸入跑 15 幀
+    // 幀 0 按左＋衝刺，之後無輸入跑滿衝刺＋2 幀
     const masks: InputMask[] = [
       INPUT_BITS.LEFT | INPUT_BITS.DASH,
-      ...Array<InputMask>(15).fill(INPUT_MASK_NONE),
+      ...Array<InputMask>(totalDashFrames + 2).fill(INPUT_MASK_NONE),
     ];
     const run = runFrames(onCooldown, masks, goldenConfig, world);
 
-    // 幀 0（啟動 1F）
+    // 啟動階段
     expect(run.states[0].player.state).toBe('NormalDash');
     expect(run.states[0].player.facing).toBe(-1);
     expect(run.states[0].player.dash.phase).toBe('startup');
     expect(run.states[0].player.vx).toBe(0);
 
-    // 幀 1..10（持續 10F）：每幀 -4096（-16px）
-    for (let f = 1; f <= 10; f++) {
+    // 持續階段
+    for (let k = 1; k <= activeFrames; k++) {
+      const f = startupFrames + k - 1;
       expect(run.states[f].player.state).toBe('NormalDash');
       expect(run.states[f].player.dash.phase).toBe('active');
-      expect(run.states[f].player.vx).toBe(-goldenConfig.dash.normalDash.speed);
+      expect(run.states[f].player.vx).toBe(-speed);
     }
 
-    // 幀 11..12（後搖 2F）：速度為 0，總位移精確 -160px（-40960 定點單位），一般衝刺冷卻尚未起算
-    expect(run.states[12].player.state).toBe('NormalDash');
-    expect(run.states[12].player.dash.phase).toBe('recovery');
-    expect(run.states[12].player.x - pxToFixed(600)).toBe(-pxToFixed(160));
-    expect(run.states[12].player.dash.normalDashCooldownFrames).toBe(0);
+    // 後搖階段
+    const lastRecoveryFrame = totalDashFrames - 1;
+    expect(run.states[lastRecoveryFrame].player.state).toBe('NormalDash');
+    expect(run.states[lastRecoveryFrame].player.dash.phase).toBe('recovery');
+    expect(run.states[lastRecoveryFrame].player.x - pxToFixed(600)).toBe(-speed * activeFrames);
+    expect(run.states[lastRecoveryFrame].player.dash.normalDashCooldownFrames).toBe(0);
 
-    // 幀 13（衝刺結束當幀）：退出 NormalDash → Run，vx 截斷為 -1024，vy = 0，一般衝刺冷卻從本幀起算（21 -> 20）
-    expect(run.states[13].player.state).toBe('Run');
-    expect(run.states[13].player.vx).toBe(-goldenConfig.dash.endSpeedCap);
-    expect(run.states[13].player.vy).toBe(0);
-    expect(run.states[13].player.dash.normalDashCooldownFrames).toBe(
-      goldenConfig.dash.normalDash.cooldownFrames - 1,
+    // 結束當幀：退出 NormalDash → Run，vx 截斷為 -endSpeedCap，vy = 0，冷卻起算
+    expect(run.states[totalDashFrames].player.state).toBe('Run');
+    expect(run.states[totalDashFrames].player.vx).toBe(-goldenConfig.dash.endSpeedCap);
+    expect(run.states[totalDashFrames].player.vy).toBe(0);
+    expect(run.states[totalDashFrames].player.dash.normalDashCooldownFrames).toBe(
+      cooldownFrames - 1,
     );
 
-    // 幀 14（結束後次幀）：地面減速 256 → -768
-    expect(run.states[14].player.vx).toBe(
-      -goldenConfig.dash.endSpeedCap + goldenConfig.player.move.groundDecel,
+    // 結束後次幀：地面減速
+    expect(run.states[totalDashFrames + 1].player.vx).toBe(
+      Math.min(0, -goldenConfig.dash.endSpeedCap + goldenConfig.player.move.groundDecel),
     );
   });
 });
@@ -203,47 +211,51 @@ describe('同鍵雙模選擇條件、冷卻起算時機與僅戰鬥中倒數（G
     expect(state.inCombat).toBe(true);
     expect(isIDashReady(state.player, state.inCombat)).toBe(true);
 
-    // 1. 第 0 幀發動第一次 IDash（幀 0..14 為衝刺，幀 15 結束並起算 150F 冷卻）
+    const iDashTotal =
+      goldenConfig.dash.iDash.startupFrames +
+      goldenConfig.dash.iDash.activeFrames +
+      goldenConfig.dash.iDash.recoveryFrames;
+    const iDashCd = goldenConfig.dash.iDash.cooldownFrames;
+
+    // 1. 第 0 幀發動第一次 IDash（幀 0..iDashTotal-1 為衝刺，幀 iDashTotal 結束並起算冷卻）
     state = runFrames(
       state,
-      [INPUT_BITS.DASH, ...Array<InputMask>(15).fill(INPUT_MASK_NONE)],
+      [INPUT_BITS.DASH, ...Array<InputMask>(iDashTotal).fill(INPUT_MASK_NONE)],
       goldenConfig,
       world,
     ).state;
-    // 現在剛跑完幀 15（結束當幀），iDashCooldownFrames 應為 149（剩 149 幀冷卻）
-    expect(state.frame).toBe(16);
-    expect(state.player.dash.iDashCooldownFrames).toBe(149);
+    // 現在剛跑完結束當幀，iDashCooldownFrames 應為 iDashCd - 1
+    expect(state.frame).toBe(iDashTotal + 1);
+    expect(state.player.dash.iDashCooldownFrames).toBe(iDashCd - 1);
     expect(isIDashReady(state.player, state.inCombat)).toBe(false);
 
     // 2. 冷卻中按下衝刺 → 自動切換為 NormalDash（一般衝刺），且 iDash 冷卻持續倒數
     const normalDashStart = step(state, INPUT_BITS.DASH, goldenConfig, { world }).state;
     expect(normalDashStart.player.state).toBe('NormalDash');
-    expect(normalDashStart.player.dash.iDashCooldownFrames).toBe(148);
+    expect(normalDashStart.player.dash.iDashCooldownFrames).toBe(iDashCd - 2);
 
-    // 3. 驗證精確冷卻邊界：從幀 15（結束當幀）起算 150F → 幀 164 仍冷卻中，幀 165（15 + 150）精確就緒！
-    // 從剛跑完幀 15 的 state 推進 148 幀（到達幀 164 開始前：iDashCooldownFrames = 1）
-    const atFrame164Before = runFrames(
+    // 3. 驗證精確冷卻邊界：從結束當幀起算 iDashCd → 最後一個冷卻幀（cd=1）仍發動 NormalDash，次幀（cd=0）發動 IDash
+    const atLastCooldownBefore = runFrames(
       state,
-      Array<InputMask>(148).fill(INPUT_MASK_NONE),
+      Array<InputMask>(iDashCd - 2).fill(INPUT_MASK_NONE),
       goldenConfig,
       world,
     ).state;
-    expect(atFrame164Before.frame).toBe(164);
-    expect(atFrame164Before.player.dash.iDashCooldownFrames).toBe(1);
+    expect(atLastCooldownBefore.frame).toBe(iDashTotal + iDashCd - 1);
+    expect(atLastCooldownBefore.player.dash.iDashCooldownFrames).toBe(1);
 
-    // 幀 164（第 150 個冷卻幀）按衝刺 → 仍應發動 NormalDash（不能發動 IDash）
-    const pressAtFrame164 = step(atFrame164Before, INPUT_BITS.DASH, goldenConfig, { world }).state;
-    expect(pressAtFrame164.player.state).toBe('NormalDash');
+    const pressAtLastCd = step(atLastCooldownBefore, INPUT_BITS.DASH, goldenConfig, { world }).state;
+    expect(pressAtLastCd.player.state).toBe('NormalDash');
 
-    // 再推進 1 幀不按鍵，到達幀 165 開始前：iDashCooldownFrames === 0（精確滿 150F！）
-    const atFrame165Before = step(atFrame164Before, INPUT_MASK_NONE, goldenConfig, { world }).state;
-    expect(atFrame165Before.frame).toBe(165);
-    expect(atFrame165Before.player.dash.iDashCooldownFrames).toBe(0);
-    expect(isIDashReady(atFrame165Before.player, atFrame165Before.inCombat)).toBe(true);
+    // 再推進 1 幀不按鍵，冷卻歸零
+    const atReadyBefore = step(atLastCooldownBefore, INPUT_MASK_NONE, goldenConfig, { world }).state;
+    expect(atReadyBefore.frame).toBe(iDashTotal + iDashCd);
+    expect(atReadyBefore.player.dash.iDashCooldownFrames).toBe(0);
+    expect(isIDashReady(atReadyBefore.player, atReadyBefore.inCombat)).toBe(true);
 
-    // 幀 165 按衝刺 → 成功發動 IDash！
-    const pressAtFrame165 = step(atFrame165Before, INPUT_BITS.DASH, goldenConfig, { world }).state;
-    expect(pressAtFrame165.player.state).toBe('IDash');
+    // 按衝刺 → 成功發動 IDash！
+    const pressAtReady = step(atReadyBefore, INPUT_BITS.DASH, goldenConfig, { world }).state;
+    expect(pressAtReady.player.state).toBe('IDash');
   });
 
   it('一般衝刺冷卻 21F 從結束當幀起算：阻擋精確 21 幀，第 22 幀（結束幀 + 21）可再次發動一般衝刺', () => {
@@ -261,34 +273,40 @@ describe('同鍵雙模選擇條件、冷卻起算時機與僅戰鬥中倒數（G
       },
     };
 
-    // 幀 0 按衝刺 → NormalDash（幀 0..12），幀 13 結束當幀起算 21F 冷卻（末值 20）
+    const normalTotal =
+      goldenConfig.dash.normalDash.startupFrames +
+      goldenConfig.dash.normalDash.activeFrames +
+      goldenConfig.dash.normalDash.recoveryFrames;
+    const normalCd = goldenConfig.dash.normalDash.cooldownFrames;
+
+    // 幀 0 按衝刺 → NormalDash，幀 normalTotal 結束當幀起算 normalCd 冷卻（末值 normalCd - 1）
     const afterEnd = runFrames(
       readyForNormal,
-      [INPUT_BITS.DASH, ...Array<InputMask>(13).fill(INPUT_MASK_NONE)],
+      [INPUT_BITS.DASH, ...Array<InputMask>(normalTotal).fill(INPUT_MASK_NONE)],
       goldenConfig,
       world,
     ).state;
-    expect(afterEnd.frame).toBe(14);
-    expect(afterEnd.player.dash.normalDashCooldownFrames).toBe(20);
+    expect(afterEnd.frame).toBe(normalTotal + 1);
+    expect(afterEnd.player.dash.normalDashCooldownFrames).toBe(normalCd - 1);
 
-    // 再過 19 幀到達幀 33（第 21 個冷卻幀，normalDashCooldownFrames === 1）
-    const atFrame33 = runFrames(
+    // 再過 normalCd - 2 幀到達最後一個冷卻幀（normalDashCooldownFrames === 1）
+    const atLastCd = runFrames(
       afterEnd,
-      Array<InputMask>(19).fill(INPUT_MASK_NONE),
+      Array<InputMask>(normalCd - 2).fill(INPUT_MASK_NONE),
       goldenConfig,
       world,
     ).state;
-    expect(atFrame33.frame).toBe(33);
-    expect(atFrame33.player.dash.normalDashCooldownFrames).toBe(1);
+    expect(atLastCd.frame).toBe(normalTotal + normalCd - 1);
+    expect(atLastCd.player.dash.normalDashCooldownFrames).toBe(1);
 
-    // 幀 33 按衝刺 → 仍被冷卻阻擋（保持緩衝，不發動）；幀 34（13 + 21）自動由緩衝發動 NormalDash！
-    const frame33Res = step(atFrame33, INPUT_BITS.DASH, goldenConfig, { world }).state;
-    expect(frame33Res.player.state).not.toBe('NormalDash');
-    expect(frame33Res.inputBuffer.action).toBe('dash');
-    expect(frame33Res.player.dash.normalDashCooldownFrames).toBe(0);
+    // 最後冷卻幀按衝刺 → 仍被冷卻阻擋（保持緩衝）；次幀（normalTotal + normalCd）自動由緩衝發動 NormalDash！
+    const lastCdRes = step(atLastCd, INPUT_BITS.DASH, goldenConfig, { world }).state;
+    expect(lastCdRes.player.state).not.toBe('NormalDash');
+    expect(lastCdRes.inputBuffer.action).toBe('dash');
+    expect(lastCdRes.player.dash.normalDashCooldownFrames).toBe(0);
 
-    const frame34Res = step(frame33Res, INPUT_MASK_NONE, goldenConfig, { world }).state;
-    expect(frame34Res.player.state).toBe('NormalDash');
+    const readyRes = step(lastCdRes, INPUT_MASK_NONE, goldenConfig, { world }).state;
+    expect(readyRes.player.state).toBe('NormalDash');
   });
 
   it('脫戰（inCombat === false）：永遠發動無敵衝刺、結束不進冷卻，且既有冷卻在脫戰期間不倒數', () => {
@@ -535,34 +553,46 @@ describe('平 A 後搖可被衝刺取消與 6F 輸入緩衝（GDD 第 2.1、2.2�
   it('平 A 起手與判定中不可被衝刺取消；判定中末段按下衝刺透過 6F 緩衝於後搖第 1 幀自動取消發動衝刺；後搖期間按下立即取消', () => {
     const { world, spawnX, spawnY } = createDashTestWorld();
     const initial = createInitialSimState(goldenConfig, 501, { x: spawnX, y: spawnY }, world);
+    const startup = goldenConfig.melee.startupFrames;
+    const active = goldenConfig.melee.activeFrames;
+    const recoveryStart = startup + active;
 
-    // 情境 A：起手第 2 幀（幀 1，距後搖幀 9 有 8 幀 > 6F）按衝刺 → 不可取消，且緩衝過期後搖不會觸發
-    const masksEarly = Array<InputMask>(12).fill(INPUT_MASK_NONE);
+    // 情境 A：使用較短緩衝（確保起手按鍵在進後搖前過期），驗證起手與判定中不可取消且緩衝過期不會在後搖觸發
+    const shortBufferConfig: TunablesConfig = {
+      ...goldenConfig,
+      input: {
+        ...goldenConfig.input,
+        bufferFrames: Math.max(1, recoveryStart - 2),
+      },
+    };
+    const masksEarly = Array<InputMask>(recoveryStart + 3).fill(INPUT_MASK_NONE);
     masksEarly[0] = INPUT_BITS.ATTACK;
     masksEarly[1] = INPUT_BITS.DASH;
-    const runEarly = runFrames(initial, masksEarly, goldenConfig, world);
+    const runEarly = runFrames(initial, masksEarly, shortBufferConfig, world);
     expect(runEarly.states[1].player.state).toBe('MeleeAttack');
     expect(runEarly.states[1].player.melee.phase).toBe('startup');
-    expect(runEarly.states[9].player.state).toBe('MeleeAttack');
-    expect(runEarly.states[9].player.melee.phase).toBe('recovery');
+    expect(runEarly.states[recoveryStart].player.state).toBe('MeleeAttack');
+    expect(runEarly.states[recoveryStart].player.melee.phase).toBe('recovery');
 
-    // 情境 B：判定中末段（幀 7，距後搖第 1 幀幀 9 僅 2 幀 ≤ 6F）按衝刺 → 幀 7、8 仍在判定中，幀 9 進入後搖立刻消費緩衝取消發動 IDash！
-    const masksBufferedCancel = Array<InputMask>(12).fill(INPUT_MASK_NONE);
+    // 情境 B：判定中末段按衝刺 → 判定中不可取消，進入後搖第 1 幀立刻消費緩衝取消發動 IDash！
+    const pressFrame = recoveryStart - 2;
+    const masksBufferedCancel = Array<InputMask>(recoveryStart + 3).fill(INPUT_MASK_NONE);
     masksBufferedCancel[0] = INPUT_BITS.ATTACK;
-    masksBufferedCancel[7] = INPUT_BITS.DASH;
+    masksBufferedCancel[pressFrame] = INPUT_BITS.DASH;
     const runBuffered = runFrames(initial, masksBufferedCancel, goldenConfig, world);
-    expect(runBuffered.states[7].player.state).toBe('MeleeAttack');
-    expect(runBuffered.states[7].player.melee.phase).toBe('active');
-    expect(runBuffered.states[8].player.state).toBe('MeleeAttack');
-    expect(runBuffered.states[8].player.melee.phase).toBe('active');
-    expect(runBuffered.states[9].player.state).toBe('IDash');
-    expect(runBuffered.states[9].player.melee.phase).toBe('none');
-    expect(runBuffered.states[9].player.activeHitboxes).toEqual([]);
+    expect(runBuffered.states[pressFrame].player.state).toBe('MeleeAttack');
+    expect(runBuffered.states[pressFrame].player.melee.phase).toBe('active');
+    expect(runBuffered.states[recoveryStart - 1].player.state).toBe('MeleeAttack');
+    expect(runBuffered.states[recoveryStart - 1].player.melee.phase).toBe('active');
+    expect(runBuffered.states[recoveryStart].player.state).toBe('IDash');
+    expect(runBuffered.states[recoveryStart].player.melee.phase).toBe('none');
+    expect(runBuffered.states[recoveryStart].player.activeHitboxes).toEqual([]);
 
-    // 情境 C：後搖中段（幀 12）直接按衝刺 → 立刻取消平 A 並發動衝刺（記錄狀態轉換日誌）
-    let state = runFrames(
+    // 情境 C：後搖中段直接按衝刺 → 立刻取消平 A 並發動衝刺（記錄狀態轉換日誌）
+    const cancelFrame = recoveryStart + 2;
+    const state = runFrames(
       initial,
-      [INPUT_BITS.ATTACK, ...Array<InputMask>(11).fill(INPUT_MASK_NONE)],
+      [INPUT_BITS.ATTACK, ...Array<InputMask>(cancelFrame - 1).fill(INPUT_MASK_NONE)],
       goldenConfig,
       world,
     ).state;
@@ -573,7 +603,7 @@ describe('平 A 後搖可被衝刺取消與 6F 輸入緩衝（GDD 第 2.1、2.2�
     expect(cancelRes.state.player.state).toBe('IDash');
     expect(cancelRes.state.player.melee.phase).toBe('none');
     expect(extractStateTransitions(cancelRes.events)).toContainEqual({
-      frame: 12,
+      frame: cancelFrame,
       from: 'MeleeAttack',
       to: 'IDash',
       reason: 'dash_cancel_melee',

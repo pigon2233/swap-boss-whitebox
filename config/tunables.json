@@ -8,15 +8,15 @@
     "hitbox": { "width": 5120, "height": 10240 },
     "hp": 5,
     "move": {
-      "maxRunSpeed": 1024,
-      "groundAccel": 128,
-      "groundDecel": 256,
-      "airAccel": 64,
-      "airDecel": 32,
-      "gravity": 64,
-      "maxFallSpeed": 2560,
+      "maxRunSpeed": 1408,
+      "groundAccel": 704,
+      "groundDecel": 704,
+      "airAccel": 512,
+      "airDecel": 384,
+      "gravity": 128,
+      "maxFallSpeed": 3328,
       "jumpVelocity": -2816,
-      "jumpCutVelocity": -1024,
+      "jumpCutVelocity": -640,
       "wallSlideMaxFallSpeed": 512,
       "wallJumpHorizontalVelocity": 1280,
       "wallJumpVerticalVelocity": -2560,
@@ -29,9 +29,9 @@
   },
   "melee": {
     "comboLength": 3,
-    "startupFrames": 4,
-    "activeFrames": 5,
-    "recoveryFrames": 9,
+    "startupFrames": 2,
+    "activeFrames": 4,
+    "recoveryFrames": 7,
     "hitboxHorizontal": { "width": 17408, "height": 8192 },
     "hitboxUp": { "width": 10240, "height": 17408 },
     "hitboxDown": { "width": 10240, "height": 17408 },
@@ -42,7 +42,7 @@
     "iDash": {
       "startupFrames": 1,
       "activeFrames": 12,
-      "recoveryFrames": 2,
+      "recoveryFrames": 1,
       "cooldownFrames": 150,
       "speed": 3840,
       "invulnFrames": 12
@@ -50,7 +50,7 @@
     "normalDash": {
       "startupFrames": 1,
       "activeFrames": 10,
-      "recoveryFrames": 2,
+      "recoveryFrames": 1,
       "cooldownFrames": 21,
       "speed": 4096,
       "airUses": 1
@@ -125,6 +125,12 @@
     "chainHitWindowFrames": 180,
     "deathResetFrames": 60,
     "h1BatchRounds": 10
+  },
+  "feedback": {
+    "hitstopMeleeFrames": 3,
+    "hitstopFinisherFrames": 5,
+    "hitstopHurtFrames": 6,
+    "cameraZoomPercent": 175
   },
   "room": {
     "bounds": { "x": 0, "y": 0, "width": 307200, "height": 153600 },

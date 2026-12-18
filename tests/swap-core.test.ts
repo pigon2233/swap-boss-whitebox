@@ -857,6 +857,14 @@ describe('傳送中受擊、Hazard 落點受傷延後硬直擊退與傳送中致
     expect(state.player.invulnFrames).toBe(0);
     expect(state.player.swap.pendingHit).toBe(true);
     expect(state.player.swap.pendingKnockbackDir).toBe(-1);
+    expect(state.hitstopFrames).toBe(goldenConfig.feedback.hitstopHurtFrames);
+
+    // 先跑完受擊頓幀（hitstopHurtFrames），期間傳送狀態與計時皆凍結
+    for (let h = 0; h < goldenConfig.feedback.hitstopHurtFrames; h++) {
+      state = step(state, INPUT_MASK_NONE, goldenConfig, { world }).state;
+      expect(state.player.state).toBe('Swap');
+      expect(state.player.invulnFrames).toBe(0);
+    }
 
     // 第 2–4 幀照常完成換位，不中斷，仍無 65F 無敵
     for (let i = 0; i < 3; i++) {
@@ -940,6 +948,17 @@ describe('傳送中受擊、Hazard 落點受傷延後硬直擊退與傳送中致
     expect(state.player.swap.hazardHitApplied).toBe(true);
     expect(state.player.swap.pendingHit).toBe(true);
     expect(state.player.swap.pendingKnockbackDir).toBe(1);
+    expect(state.hitstopFrames).toBe(goldenConfig.feedback.hitstopHurtFrames);
+
+    // 先跑完受擊頓幀（hitstopHurtFrames）
+    for (let h = 0; h < goldenConfig.feedback.hitstopHurtFrames; h++) {
+      state = step(state, INPUT_MASK_NONE, goldenConfig, {
+        world,
+        hazardZones: [hazardAtTarget],
+      }).state;
+      expect(state.player.state).toBe('Swap');
+      expect(state.player.hp).toBe(3);
+    }
 
     // 第 4 幀：仍停在目標點 Hazard 上，同場傳送不重複扣血
     state = step(state, INPUT_MASK_NONE, goldenConfig, {
@@ -1000,8 +1019,13 @@ describe('傳送中受擊、Hazard 落點受傷延後硬直擊退與傳送中致
     expect(state.player.y).toBe(pushedY);
     expect(state.player.hp).toBe(4);
     expect(state.player.swap.pendingHit).toBe(true);
+    expect(state.hitstopFrames).toBe(goldenConfig.feedback.hitstopHurtFrames);
 
-    // 第 4 幀仍在 Swap，第 5 幀進 HurtStun
+    // 先跑完受擊頓幀，接著第 4 幀仍在 Swap，第 5 幀進 HurtStun
+    for (let h = 0; h < goldenConfig.feedback.hitstopHurtFrames; h++) {
+      state = step(state, INPUT_MASK_NONE, goldenConfig, { world, hazardZones: [hazardAbove] }).state;
+      expect(state.player.state).toBe('Swap');
+    }
     state = step(state, INPUT_MASK_NONE, goldenConfig, { world, hazardZones: [hazardAbove] }).state;
     expect(state.player.state).toBe('Swap');
     state = step(state, INPUT_MASK_NONE, goldenConfig, { world, hazardZones: [hazardAbove] }).state;
@@ -1037,6 +1061,14 @@ describe('傳送中受擊、Hazard 落點受傷延後硬直擊退與傳送中致
     expect(state.player.hp).toBe(0);
     expect(state.player.swap.pendingHitFatal).toBe(true);
     expect(state.markers).toHaveLength(2);
+    expect(state.hitstopFrames).toBe(goldenConfig.feedback.hitstopHurtFrames);
+
+    // 先跑完受擊頓幀（hitstopHurtFrames），期間維持 Swap
+    for (let h = 0; h < goldenConfig.feedback.hitstopHurtFrames; h++) {
+      state = step(state, INPUT_MASK_NONE, goldenConfig, { world }).state;
+      expect(state.player.state).toBe('Swap');
+      expect(state.player.hp).toBe(0);
+    }
 
     // 第 2–4 幀持續跑完傳送，仍為 Swap
     for (let i = 0; i < 3; i++) {

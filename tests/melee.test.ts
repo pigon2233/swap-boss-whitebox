@@ -99,44 +99,48 @@ function runMeleeSequence(
   return { state, states, targets, allHits };
 }
 
-describe('三段平 A 階段幀數（起手 4F／判定中 5F／後搖 9F，GDD 第 2.1、3、10.2 節）', () => {
-  it('單段平 A 精確分開記錄起手 4F、判定中 5F、後搖 9F（共 18F），只在判定中產生作用中 Hitbox，第 19 幀退回 Idle', () => {
+describe('三段平 A 階段幀數（依設定檔 startup／active／recovery，GDD 第 2.1、3、10.2 節）', () => {
+  it('單段平 A 精確分開記錄起手、判定中、後搖，只在判定中產生作用中 Hitbox，結束當幀退回 Idle', () => {
     const { world, spawnX, spawnY } = createMeleeTestWorld();
     const initial = createInitialSimState(goldenConfig, 101, { x: spawnX, y: spawnY }, world);
+    const startup = goldenConfig.melee.startupFrames;
+    const active = goldenConfig.melee.activeFrames;
+    const recovery = goldenConfig.melee.recoveryFrames;
+    const total = startup + active + recovery;
 
-    // 第 0 幀按平 A，之後連續 18 幀無輸入（共 19 幀）
-    const masks: InputMask[] = [INPUT_BITS.ATTACK, ...Array<InputMask>(18).fill(INPUT_MASK_NONE)];
+    // 第 0 幀按平 A，之後連續 total 幀無輸入（共 total + 1 幀）
+    const masks: InputMask[] = [INPUT_BITS.ATTACK, ...Array<InputMask>(total).fill(INPUT_MASK_NONE)];
     const run = runMeleeSequence(initial, masks, goldenConfig, world);
 
     const phases: MeleePhase[] = run.states.map((s) => s.player.melee.phase);
     const hitboxCounts = run.states.map((s) => s.player.activeHitboxes.length);
 
-    // 幀 0..3（4F）：起手 startup，無判定框
-    expect(phases.slice(0, 4)).toEqual(['startup', 'startup', 'startup', 'startup']);
-    expect(hitboxCounts.slice(0, 4)).toEqual([0, 0, 0, 0]);
+    // 起手階段：無判定框
+    expect(phases.slice(0, startup)).toEqual(Array<MeleePhase>(startup).fill('startup'));
+    expect(hitboxCounts.slice(0, startup)).toEqual(Array<number>(startup).fill(0));
 
-    // 幀 4..8（5F）：判定中 active，有 1 個作用中判定框
-    expect(phases.slice(4, 9)).toEqual(['active', 'active', 'active', 'active', 'active']);
-    expect(hitboxCounts.slice(4, 9)).toEqual([1, 1, 1, 1, 1]);
+    // 判定中階段：有 1 個作用中判定框
+    expect(phases.slice(startup, startup + active)).toEqual(Array<MeleePhase>(active).fill('active'));
+    expect(hitboxCounts.slice(startup, startup + active)).toEqual(Array<number>(active).fill(1));
 
-    // 幀 9..17（9F）：後搖 recovery，無判定框
-    expect(phases.slice(9, 18)).toEqual(Array<MeleePhase>(9).fill('recovery'));
-    expect(hitboxCounts.slice(9, 18)).toEqual(Array<number>(9).fill(0));
+    // 後搖階段：無判定框
+    expect(phases.slice(startup + active, total)).toEqual(Array<MeleePhase>(recovery).fill('recovery'));
+    expect(hitboxCounts.slice(startup + active, total)).toEqual(Array<number>(recovery).fill(0));
 
-    // 前 18 幀皆維持 MeleeAttack、連段第 1 段、同一 AttackInstanceID
-    for (let i = 0; i < 18; i++) {
+    // 前 total 幀皆維持 MeleeAttack、連段第 1 段、同一 AttackInstanceID
+    for (let i = 0; i < total; i++) {
       expect(run.states[i].player.state).toBe('MeleeAttack');
       expect(run.states[i].player.melee.comboStep).toBe(1);
       expect(run.states[i].player.melee.attackInstanceId).toBe(1);
     }
 
-    // 第 19 幀（索引 18）：後搖結束退出 MeleeAttack 回 Idle，清空平 A 子狀態
-    expect(run.states[18].player.state).toBe('Idle');
-    expect(run.states[18].player.melee.phase).toBe('none');
-    expect(run.states[18].player.melee.direction).toBe('none');
-    expect(run.states[18].player.melee.comboStep).toBe(0);
-    expect(run.states[18].player.melee.attackInstanceId).toBe(0);
-    expect(run.states[18].player.activeHitboxes).toEqual([]);
+    // 第 total + 1 幀（索引 total）：後搖結束退出 MeleeAttack 回 Idle，清空平 A 子狀態
+    expect(run.states[total].player.state).toBe('Idle');
+    expect(run.states[total].player.melee.phase).toBe('none');
+    expect(run.states[total].player.melee.direction).toBe('none');
+    expect(run.states[total].player.melee.comboStep).toBe(0);
+    expect(run.states[total].player.melee.attackInstanceId).toBe(0);
+    expect(run.states[total].player.activeHitboxes).toEqual([]);
   });
 });
 
@@ -144,15 +148,16 @@ describe('橫劈、上劈、下劈輸入方式與精確判定框（GDD 第 10.2 
   it('地面平 A ＝ 橫劈（68×32px 前方垂直置中）；地面按住下＋平 A 仍視為橫劈；向左面向時判定框在左側', () => {
     const { world, spawnX, spawnY } = createMeleeTestWorld();
     const initial = createInitialSimState(goldenConfig, 102, { x: spawnX, y: spawnY }, world);
+    const activeIdx = goldenConfig.melee.startupFrames;
 
     // 1. 面向右橫劈
     const rightRun = runMeleeSequence(
       initial,
-      [INPUT_BITS.ATTACK, ...Array<InputMask>(4).fill(INPUT_MASK_NONE)],
+      [INPUT_BITS.ATTACK, ...Array<InputMask>(activeIdx).fill(INPUT_MASK_NONE)],
       goldenConfig,
       world,
     );
-    const rightActive = rightRun.states[4].player;
+    const rightActive = rightRun.states[activeIdx].player;
     expect(rightActive.melee.direction).toBe('horizontal');
     expect(rightActive.activeHitboxes).toHaveLength(1);
     const rightBox = rightActive.activeHitboxes[0].box;
@@ -166,20 +171,20 @@ describe('橫劈、上劈、下劈輸入方式與精確判定框（GDD 第 10.2 
     // 2. 地面按住下＋平 A → 必須視為橫劈（非下劈）
     const groundDownRun = runMeleeSequence(
       initial,
-      [INPUT_BITS.DOWN | INPUT_BITS.ATTACK, ...Array<InputMask>(4).fill(INPUT_MASK_NONE)],
+      [INPUT_BITS.DOWN | INPUT_BITS.ATTACK, ...Array<InputMask>(activeIdx).fill(INPUT_MASK_NONE)],
       goldenConfig,
       world,
     );
-    expect(groundDownRun.states[4].player.melee.direction).toBe('horizontal');
+    expect(groundDownRun.states[activeIdx].player.melee.direction).toBe('horizontal');
 
     // 3. 面向左橫劈（按住左＋平 A）
     const leftRun = runMeleeSequence(
       initial,
-      [INPUT_BITS.LEFT | INPUT_BITS.ATTACK, ...Array<InputMask>(4).fill(INPUT_MASK_NONE)],
+      [INPUT_BITS.LEFT | INPUT_BITS.ATTACK, ...Array<InputMask>(activeIdx).fill(INPUT_MASK_NONE)],
       goldenConfig,
       world,
     );
-    const leftActive = leftRun.states[4].player;
+    const leftActive = leftRun.states[activeIdx].player;
     expect(leftActive.facing).toBe(-1);
     expect(leftActive.melee.direction).toBe('horizontal');
     expect(leftActive.activeHitboxes[0].box).toEqual({
@@ -199,6 +204,7 @@ describe('橫劈、上劈、下劈輸入方式與精確判定框（GDD 第 10.2 
       hp: 10,
       distancePx: 30,
     });
+    const activeIdx = goldenConfig.melee.startupFrames;
 
     const run = runMeleeSequence(
       initial,
@@ -208,7 +214,7 @@ describe('橫劈、上劈、下劈輸入方式與精確判定框（GDD 第 10.2 
       [targetAbove, targetFront],
     );
 
-    const activePlayer = run.states[4].player;
+    const activePlayer = run.states[activeIdx].player;
     expect(activePlayer.melee.direction).toBe('up');
     expect(activePlayer.activeHitboxes[0].box).toEqual({
       x: activePlayer.x + divFloor(activePlayer.width - goldenConfig.melee.hitboxUp.width, 2),
@@ -240,6 +246,7 @@ describe('橫劈、上劈、下劈輸入方式與精確判定框（GDD 第 10.2 
       },
     };
     expect(airMoving.player.onGround).toBe(false);
+    const activeIdx = goldenConfig.melee.startupFrames;
 
     // 空中按下＋平 A，之後按住左鍵：v0.10 起空中平 A 照常套用空中加減速
     const masks: InputMask[] = [
@@ -266,7 +273,7 @@ describe('橫劈、上劈、下劈輸入方式與精確判定框（GDD 第 10.2 
     // 按住左鍵後水平速度確實改變（不再被鎖定為初速）
     expect(run.states[8].player.vx).toBeLessThan(512);
 
-    const activePlayer = run.states[4].player;
+    const activePlayer = run.states[activeIdx].player;
     expect(activePlayer.melee.direction).toBe('down');
     expect(activePlayer.activeHitboxes[0].box).toEqual({
       x: activePlayer.x + divFloor(activePlayer.width - goldenConfig.melee.hitboxDown.width, 2),
@@ -283,30 +290,35 @@ describe('三段連段接續窗口、傷害 1/1/2 與連段重置（GDD 第 10.2
     const initial = createInitialSimState(goldenConfig, 201, { x: spawnX, y: spawnY }, world);
     const target = createFakeTargetInFrontOf(initial.player, { id: 10, hp: 20 });
 
-    // 每一段 18F（幀 0..17, 18..35, 36..53）：
-    // - 幀 0：按平 A 發動第 1 段（後搖為幀 9..17）
-    // - 幀 11（第 1 段後搖第 3 幀）：按平 A 預約接續第 2 段
-    // - 幀 29（第 2 段後搖第 3 幀）：按平 A 預約接續第 3 段
-    // - 第 3 段結束（幀 54）自然退回 Idle，幀 55 再按平 A 應重新從第 1 段開始（傷害 1）
-    const masks = Array<InputMask>(75).fill(INPUT_MASK_NONE);
+    const hitstop12 = goldenConfig.feedback.hitstopMeleeFrames;
+    const hitstop3 = goldenConfig.feedback.hitstopFinisherFrames;
+    const seg1Len = MELEE_TOTAL + hitstop12;
+    const seg2Start = seg1Len;
+    const seg2Len = MELEE_TOTAL + hitstop12;
+    const seg3Start = seg2Start + seg2Len;
+    const seg3Len = MELEE_TOTAL + hitstop3;
+    const idleFrame = seg3Start + seg3Len;
+    const reAttackFrame = idleFrame + 1;
+
+    const masks = Array<InputMask>(reAttackFrame + MELEE_TOTAL + hitstop12 + 2).fill(INPUT_MASK_NONE);
     masks[0] = INPUT_BITS.ATTACK;
-    masks[11] = INPUT_BITS.ATTACK;
-    masks[29] = INPUT_BITS.ATTACK;
-    masks[55] = INPUT_BITS.ATTACK;
+    masks[MELEE_RECOVERY_START + hitstop12 + 1] = INPUT_BITS.ATTACK; // 第 1 段後搖預約第 2 段
+    masks[seg2Start + MELEE_RECOVERY_START + hitstop12 + 1] = INPUT_BITS.ATTACK; // 第 2 段後搖預約第 3 段
+    masks[reAttackFrame] = INPUT_BITS.ATTACK; // 第 3 段結束回 Idle 後再按平 A → 回到第 1 段
 
     const run = runMeleeSequence(initial, masks, goldenConfig, world, [target]);
 
     // 驗證每段連段編號與攻擊實例 ID
-    expect(run.states[4].player.melee.comboStep).toBe(1);
-    expect(run.states[18].player.melee.comboStep).toBe(2);
-    expect(run.states[18].player.melee.phase).toBe('startup');
-    expect(run.states[36].player.melee.comboStep).toBe(3);
-    expect(run.states[36].player.melee.phase).toBe('startup');
-    expect(run.states[54].player.state).toBe('Idle');
-    expect(run.states[54].player.melee.comboStep).toBe(0);
+    expect(run.states[MELEE_STARTUP].player.melee.comboStep).toBe(1);
+    expect(run.states[seg2Start].player.melee.comboStep).toBe(2);
+    expect(run.states[seg2Start].player.melee.phase).toBe('startup');
+    expect(run.states[seg3Start].player.melee.comboStep).toBe(3);
+    expect(run.states[seg3Start].player.melee.phase).toBe('startup');
+    expect(run.states[idleFrame].player.state).toBe('Idle');
+    expect(run.states[idleFrame].player.melee.comboStep).toBe(0);
     // 第 3 段後搖結束後再按平 A → 回到第 1 段
-    expect(run.states[55].player.state).toBe('MeleeAttack');
-    expect(run.states[55].player.melee.comboStep).toBe(1);
+    expect(run.states[reAttackFrame].player.state).toBe('MeleeAttack');
+    expect(run.states[reAttackFrame].player.melee.comboStep).toBe(1);
 
     // 4 次出手應命中目標 4 次，傷害依序為 [1, 1, 2, 1]，且 4 次 AttackInstanceID 皆不同
     expect(run.allHits.map((h) => h.damage)).toEqual([1, 1, 2, 1]);
@@ -321,37 +333,44 @@ describe('三段連段接續窗口、傷害 1/1/2 與連段重置（GDD 第 10.2
     const { world, spawnX, spawnY } = createMeleeTestWorld();
     const initial = createInitialSimState(goldenConfig, 202, { x: spawnX, y: spawnY }, world);
 
-    // 情境 A：第 1 段 active 末段（幀 7，距後搖第 1 幀幀 9 僅 2 幀 ≤ 6F）按下平 A → 進入後搖即預約第 2 段
-    const masksBuffered = Array<InputMask>(25).fill(INPUT_MASK_NONE);
+    // 情境 A：第 1 段 active 末段按下平 A → 進入後搖即預約第 2 段
+    const masksBuffered = Array<InputMask>(MELEE_TOTAL + 5).fill(INPUT_MASK_NONE);
     masksBuffered[0] = INPUT_BITS.ATTACK;
-    masksBuffered[7] = INPUT_BITS.ATTACK;
+    masksBuffered[MELEE_RECOVERY_START - 2] = INPUT_BITS.ATTACK;
     const runBuffered = runMeleeSequence(initial, masksBuffered, goldenConfig, world);
-    expect(runBuffered.states[9].player.melee.phase).toBe('recovery');
-    expect(runBuffered.states[9].player.melee.comboQueued).toBe(true);
-    expect(runBuffered.states[18].player.melee.comboStep).toBe(2);
+    expect(runBuffered.states[MELEE_RECOVERY_START].player.melee.phase).toBe('recovery');
+    expect(runBuffered.states[MELEE_RECOVERY_START].player.melee.comboQueued).toBe(true);
+    expect(runBuffered.states[MELEE_TOTAL].player.melee.comboStep).toBe(2);
 
-    // 情境 B：第 1 段起手早段（幀 2，距後搖幀 9 有 7 幀 > 6F）按下平 A → 緩衝在第 8 幀已過期，不應接續第 2 段
-    const masksExpired = Array<InputMask>(25).fill(INPUT_MASK_NONE);
+    // 情境 B：起手早段按下平 A 且距後搖超過緩衝上限 → 緩衝已過期，不應接續第 2 段
+    const shortBufferConfig: TunablesConfig = {
+      ...goldenConfig,
+      input: {
+        ...goldenConfig.input,
+        bufferFrames: Math.max(1, MELEE_RECOVERY_START - 2),
+      },
+    };
+    const masksExpired = Array<InputMask>(MELEE_TOTAL + 5).fill(INPUT_MASK_NONE);
     masksExpired[0] = INPUT_BITS.ATTACK;
-    masksExpired[2] = INPUT_BITS.ATTACK;
-    const runExpired = runMeleeSequence(initial, masksExpired, goldenConfig, world);
-    expect(runExpired.states[9].player.melee.phase).toBe('recovery');
-    expect(runExpired.states[9].player.melee.comboQueued).toBe(false);
-    expect(runExpired.states[18].player.state).toBe('Idle');
+    masksExpired[1] = INPUT_BITS.ATTACK;
+    const runExpired = runMeleeSequence(initial, masksExpired, shortBufferConfig, world);
+    expect(runExpired.states[MELEE_RECOVERY_START].player.melee.phase).toBe('recovery');
+    expect(runExpired.states[MELEE_RECOVERY_START].player.melee.comboQueued).toBe(false);
+    expect(runExpired.states[MELEE_TOTAL].player.state).toBe('Idle');
 
-    // 情境 C：後搖結束未接續，幀 19 再按平 A → 連段已重置回第 1 段
-    const masksReset = Array<InputMask>(25).fill(INPUT_MASK_NONE);
+    // 情境 C：後搖結束未接續，次幀再按平 A → 連段已重置回第 1 段
+    const masksReset = Array<InputMask>(MELEE_TOTAL + 5).fill(INPUT_MASK_NONE);
     masksReset[0] = INPUT_BITS.ATTACK;
-    masksReset[19] = INPUT_BITS.ATTACK;
+    masksReset[MELEE_TOTAL + 1] = INPUT_BITS.ATTACK;
     const runReset = runMeleeSequence(initial, masksReset, goldenConfig, world);
-    expect(runReset.states[18].player.state).toBe('Idle');
-    expect(runReset.states[19].player.state).toBe('MeleeAttack');
-    expect(runReset.states[19].player.melee.comboStep).toBe(1);
+    expect(runReset.states[MELEE_TOTAL].player.state).toBe('Idle');
+    expect(runReset.states[MELEE_TOTAL + 1].player.state).toBe('MeleeAttack');
+    expect(runReset.states[MELEE_TOTAL + 1].player.melee.comboStep).toBe(1);
   });
 });
 
 describe('AttackInstanceID 去重與多目標命中（GDD 第 9.3 節）', () => {
-  it('同一 AttackInstanceID 在整個 5F 判定中對同一目標只結算 1 次傷害，但可同時命中不同目標', () => {
+  it('同一 AttackInstanceID 在整個判定中對同一目標只結算 1 次傷害，但可同時命中不同目標', () => {
     const { world, spawnX, spawnY } = createMeleeTestWorld();
     const initial = createInitialSimState(goldenConfig, 301, { x: spawnX, y: spawnY }, world);
 
@@ -361,7 +380,10 @@ describe('AttackInstanceID 去重與多目標命中（GDD 第 9.3 節）', () =>
     // 遠處目標（不會被命中）
     const targetFar = createFakeTargetInFrontOf(initial.player, { id: 103, hp: 10, distancePx: 120 });
 
-    const masks: InputMask[] = [INPUT_BITS.ATTACK, ...Array<InputMask>(18).fill(INPUT_MASK_NONE)];
+    const masks: InputMask[] = [
+      INPUT_BITS.ATTACK,
+      ...Array<InputMask>(MELEE_TOTAL + goldenConfig.feedback.hitstopMeleeFrames + 2).fill(INPUT_MASK_NONE),
+    ];
 
     // 刻意不更新傳入的 attackTargets（仍傳原始未改動目標），驗證模擬層本身也完成 AttackInstanceID 去重
     let state = initial;
@@ -376,7 +398,7 @@ describe('AttackInstanceID 去重與多目標命中（GDD 第 9.3 節）', () =>
       hits.push(...res.attackHits);
     }
 
-    // 5 幀 active 中，目標 101 與 102 各自只被命中剛好 1 次，遠處 103 為 0 次
+    // 整個判定中，目標 101 與 102 各自只被命中剛好 1 次，遠處 103 為 0 次
     expect(hits).toHaveLength(2);
     expect(hits.map((h) => h.targetId)).toEqual([101, 102]);
     expect(hits[0].attackInstanceId).toBe(hits[1].attackInstanceId);
@@ -430,10 +452,13 @@ describe('下劈命中回彈與重置空中一般衝刺次數（GDD 第 8、10.2
     const cannotDash = step(airNoDash, INPUT_BITS.DASH, goldenConfig, { world });
     expect(cannotDash.state.player.state).toBe('Air');
 
-    // 執行下劈（幀 0 按下＋平 A，幀 4 進入 active 命中下方目標，幀 9 進入後搖時按衝刺取消發動空中一般衝刺）
-    const masks = Array<InputMask>(12).fill(INPUT_MASK_NONE);
+    // 執行下劈：命中在 MELEE_STARTUP 觸發 hitstopMeleeFrames，之後在後搖第 1 幀取消發動空中一般衝刺
+    const hitFrame = MELEE_STARTUP;
+    const hitstop = goldenConfig.feedback.hitstopMeleeFrames;
+    const recoveryFrame = MELEE_RECOVERY_START + hitstop;
+    const masks = Array<InputMask>(recoveryFrame + 3).fill(INPUT_MASK_NONE);
     masks[0] = INPUT_BITS.DOWN | INPUT_BITS.ATTACK;
-    masks[9] = INPUT_BITS.DASH;
+    masks[recoveryFrame] = INPUT_BITS.DASH;
 
     const run = runMeleeSequence(
       airNoDash,
@@ -443,24 +468,25 @@ describe('下劈命中回彈與重置空中一般衝刺次數（GDD 第 8、10.2
       [belowTarget1, belowTarget2],
     );
 
-    // 幀 4（active 第 1 幀）：命中兩個目標，但僅觸發一次下劈回彈
-    const frame4Hits = run.allHits.filter((h) => h.frame === 4);
-    expect(frame4Hits).toHaveLength(2);
-    expect(frame4Hits.filter((h) => h.triggeredDownBounce)).toHaveLength(1);
+    // 命中當幀（active 第 1 幀）：命中兩個目標，但僅觸發一次下劈回彈
+    const hitFrameResults = run.allHits.filter((h) => h.frame === hitFrame);
+    expect(hitFrameResults).toHaveLength(2);
+    expect(hitFrameResults.filter((h) => h.triggeredDownBounce)).toHaveLength(1);
 
-    // 命中當幀結束：vy 精確等於 downHitBounceVelocity (-1792)，空中一般衝刺次數重置為 1
-    expect(run.states[4].player.vy).toBe(goldenConfig.melee.downHitBounceVelocity);
-    expect(run.states[4].player.dash.airNormalDashUsesLeft).toBe(
+    // 命中當幀結束：vy 精確等於 downHitBounceVelocity (-1792)，空中一般衝刺次數重置為 1，觸發頓幀
+    expect(run.states[hitFrame].player.vy).toBe(goldenConfig.melee.downHitBounceVelocity);
+    expect(run.states[hitFrame].player.dash.airNormalDashUsesLeft).toBe(
       goldenConfig.dash.normalDash.airUses,
     );
-    expect(run.states[4].player.melee.downBounceApplied).toBe(true);
+    expect(run.states[hitFrame].player.melee.downBounceApplied).toBe(true);
+    expect(run.states[hitFrame].hitstopFrames).toBe(hitstop);
 
-    // 幀 5 起玩家向上彈起（y 減小）
-    expect(run.states[5].player.y).toBeLessThan(run.states[4].player.y);
+    // 頓幀結束後第一個活動幀（hitFrame + hitstop + 1）玩家向上彈起（y 減小）
+    expect(run.states[hitFrame + hitstop + 1].player.y).toBeLessThan(run.states[hitFrame].player.y);
 
-    // 幀 9（後搖第 1 幀）：因下劈重置了空中一般衝刺次數，此刻按衝刺成功取消後搖並發動空中 NormalDash！
-    expect(run.states[9].player.state).toBe('NormalDash');
-    expect(run.states[9].player.dash.airNormalDashUsesLeft).toBe(0);
+    // 後搖第 1 幀：因下劈重置了空中一般衝刺次數，此刻按衝刺成功取消後搖並發動空中 NormalDash！
+    expect(run.states[recoveryFrame].player.state).toBe('NormalDash');
+    expect(run.states[recoveryFrame].player.dash.airNormalDashUsesLeft).toBe(0);
   });
 });
 
@@ -483,11 +509,19 @@ describe('平 A 參數驅動、純函式不可變性與確定性驗證', () => {
     const initial = createInitialSimState(customConfig, 501, { x: spawnX, y: spawnY }, frozenWorld);
     const target = createFakeTargetInFrontOf(initial.player, { id: 301, hp: 50 });
 
-    // 自訂單段共 2 + 3 + 4 = 9F；幀 6 預約第 2 段，幀 15 預約第 3 段
-    const masks = Array<InputMask>(27).fill(INPUT_MASK_NONE);
+    // 自訂單段共 2 + 3 + 4 = 9F；計入命中頓幀（1/2 段 +3F、3 段 +5F）
+    const customTotal = 2 + 3 + 4;
+    const customRecStart = 2 + 3;
+    const h12 = customConfig.feedback.hitstopMeleeFrames;
+    const h3 = customConfig.feedback.hitstopFinisherFrames;
+    const seg2Start = customTotal + h12;
+    const seg3Start = seg2Start + customTotal + h12;
+    const totalLen = seg3Start + customTotal + h3 + 2;
+
+    const masks = Array<InputMask>(totalLen).fill(INPUT_MASK_NONE);
     masks[0] = INPUT_BITS.ATTACK;
-    masks[6] = INPUT_BITS.ATTACK;
-    masks[15] = INPUT_BITS.ATTACK;
+    masks[customRecStart + h12 + 1] = INPUT_BITS.ATTACK;
+    masks[seg2Start + customRecStart + h12 + 1] = INPUT_BITS.ATTACK;
 
     const runOnce = () => {
       let state = initial;

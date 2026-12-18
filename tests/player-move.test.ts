@@ -113,24 +113,29 @@ function runFrames(
 }
 
 describe('玩家地面水平加減速與狀態轉換（GDD 第 10.1 節）', () => {
-  it('地面從靜止按住右鍵精確 8 幀加速到最大跑速 1024，且狀態由 Idle 轉為 Run', () => {
+  it('地面從靜止按住右鍵依 groundAccel 加速到最大跑速 maxRunSpeed，且狀態由 Idle 轉為 Run', () => {
     const { world, floorTopY } = createTestWorld();
     const spawnY = floorTopY - goldenConfig.player.hitbox.height;
     const initial = createInitialSimState(goldenConfig, 1, { x: pxToFixed(200), y: spawnY }, world);
+    const { maxRunSpeed, groundAccel } = goldenConfig.player.move;
+    const accelFrames = Math.ceil(maxRunSpeed / groundAccel);
 
     expect(initial.player.state).toBe('Idle');
     expect(initial.player.onGround).toBe(true);
 
     const run = runFrames(
       initial,
-      Array<InputMask>(10).fill(INPUT_BITS.RIGHT),
+      Array<InputMask>(accelFrames + 2).fill(INPUT_BITS.RIGHT),
       goldenConfig,
       world,
     );
 
-    const vxList = run.states.map((s) => s.player.vx);
-    expect(vxList).toEqual([128, 256, 384, 512, 640, 768, 896, 1024, 1024, 1024]);
-    expect(run.states[7].player.vx).toBe(goldenConfig.player.move.maxRunSpeed);
+    const expectedVx: number[] = [];
+    for (let k = 1; k <= accelFrames + 2; k++) {
+      expectedVx.push(Math.min(maxRunSpeed, k * groundAccel));
+    }
+    expect(run.states.map((s) => s.player.vx)).toEqual(expectedVx);
+    expect(run.states[accelFrames - 1].player.vx).toBe(maxRunSpeed);
     expect(run.states[0].player.state).toBe('Run');
     expect(run.states[0].player.facing).toBe(1);
     expect(run.transitions).toEqual([
@@ -138,52 +143,72 @@ describe('玩家地面水平加減速與狀態轉換（GDD 第 10.1 節）', () 
     ]);
   });
 
-  it('地面滿速放開方向鍵精確 4 幀停住，並由 Run 轉回 Idle；反向輸入先以減速度 4 幀停住再反向加速', () => {
+  it('地面滿速放開方向鍵依 groundDecel 停住並轉回 Idle；反向輸入先減速至 0 再反向加速', () => {
     const { world, floorTopY } = createTestWorld();
     const spawnY = floorTopY - goldenConfig.player.hitbox.height;
     const initial = createInitialSimState(goldenConfig, 2, { x: pxToFixed(200), y: spawnY }, world);
+    const { maxRunSpeed, groundAccel, groundDecel } = goldenConfig.player.move;
+    const accelFrames = Math.ceil(maxRunSpeed / groundAccel);
+    const decelFrames = Math.ceil(maxRunSpeed / groundDecel);
 
-    // 先 8 幀加速到滿速 1024
+    // 先加速到滿速
     const atFullSpeed = runFrames(
       initial,
-      Array<InputMask>(8).fill(INPUT_BITS.RIGHT),
+      Array<InputMask>(accelFrames).fill(INPUT_BITS.RIGHT),
       goldenConfig,
       world,
     ).state;
-    expect(atFullSpeed.player.vx).toBe(1024);
+    expect(atFullSpeed.player.vx).toBe(maxRunSpeed);
 
-    // 放開方向鍵：應於 4 幀內減速為 768 -> 512 -> 256 -> 0
+    // 放開方向鍵：依 groundDecel 減速至 0
     const stopping = runFrames(
       atFullSpeed,
-      Array<InputMask>(5).fill(INPUT_MASK_NONE),
+      Array<InputMask>(decelFrames + 1).fill(INPUT_MASK_NONE),
       goldenConfig,
       world,
     );
-    expect(stopping.states.map((s) => s.player.vx)).toEqual([768, 512, 256, 0, 0]);
-    expect(stopping.states[2].player.state).toBe('Run');
-    expect(stopping.states[3].player.state).toBe('Idle');
+    const expectedStopVx: number[] = [];
+    for (let k = 1; k <= decelFrames + 1; k++) {
+      expectedStopVx.push(Math.max(0, maxRunSpeed - k * groundDecel));
+    }
+    expect(stopping.states.map((s) => s.player.vx)).toEqual(expectedStopVx);
+    if (decelFrames >= 2) {
+      expect(stopping.states[decelFrames - 2].player.state).toBe('Run');
+    }
+    expect(stopping.states[decelFrames - 1].player.state).toBe('Idle');
     expect(stopping.transitions).toEqual([
-      { frame: atFullSpeed.frame + 3, from: 'Run', to: 'Idle', reason: 'stop' },
+      { frame: atFullSpeed.frame + decelFrames - 1, from: 'Run', to: 'Idle', reason: 'stop' },
     ]);
 
-    // 滿速向右時直接按左（反向輸入）：先以 groundDecel=256 減速 4 幀到 0，第 5 幀起以 groundAccel=128 向左加速
+    // 滿速向右時直接按左（反向輸入）：先以 groundDecel 減速到 0，接著以 groundAccel 向左加速
     const reversing = runFrames(
       atFullSpeed,
-      Array<InputMask>(6).fill(INPUT_BITS.LEFT),
+      Array<InputMask>(decelFrames + 2).fill(INPUT_BITS.LEFT),
       goldenConfig,
       world,
     );
-    expect(reversing.states.map((s) => s.player.vx)).toEqual([768, 512, 256, 0, -128, -256]);
+    const expectedRevVx: number[] = [];
+    let simVx = maxRunSpeed;
+    for (let k = 0; k < decelFrames + 2; k++) {
+      if (simVx > 0) {
+        simVx = Math.max(0, simVx - groundDecel);
+      } else {
+        simVx = Math.max(-maxRunSpeed, simVx - groundAccel);
+      }
+      expectedRevVx.push(simVx);
+    }
+    expect(reversing.states.map((s) => s.player.vx)).toEqual(expectedRevVx);
     expect(reversing.states[0].player.facing).toBe(-1);
-    expect(reversing.states[5].player.state).toBe('Run');
+    expect(reversing.states[decelFrames + 1].player.state).toBe('Run');
   });
 });
 
 describe('跳躍、重力、滿跳高度與可變跳躍截斷（GDD 第 10.1 節）', () => {
-  it('按住跳躍鍵滿跳：初速 -2816、44 幀上升至精確最高點 63360 定點單位（247.5 px）並安全落回地面', () => {
+  it('按住跳躍鍵滿跳：依 jumpVelocity 與 gravity 上升至精確最高點並安全落回地面', () => {
     const { world, floorTopY } = createTestWorld();
     const spawnY = floorTopY - goldenConfig.player.hitbox.height;
     const initial = createInitialSimState(goldenConfig, 3, { x: pxToFixed(400), y: spawnY }, world);
+    const { jumpVelocity, gravity, maxFallSpeed } = goldenConfig.player.move;
 
     // 持續按住跳鍵 120 幀以完整觀察起跳、最高點、最大落速與著地
     const run = runFrames(
@@ -193,13 +218,21 @@ describe('跳躍、重力、滿跳高度與可變跳躍截斷（GDD 第 10.1 節
       world,
     );
 
-    // 第 1 幀：精確套用跳躍初速 -2816，狀態由 Idle -> Air
-    expect(run.states[0].player.vy).toBe(goldenConfig.player.move.jumpVelocity);
+    // 第 1 幀：精確套用跳躍初速，狀態由 Idle -> Air
+    expect(run.states[0].player.vy).toBe(jumpVelocity);
     expect(run.states[0].player.state).toBe('Air');
     expect(run.states[0].player.onGround).toBe(false);
 
-    // 最高點為 y 最小值（y 軸向下為正）
-    // 理論值：sum_{k=1..44} 64*k = 64 * 44 * 45 / 2 = 63360 定點單位（247.5 px）
+    // 計算離散模擬的理論最高點與上升幀數
+    let expectedRise = 0;
+    let expectedApexIndex = 0;
+    let vy = jumpVelocity;
+    for (let i = 0; vy < 0; i++) {
+      expectedRise += -vy;
+      expectedApexIndex = i;
+      vy += gravity;
+    }
+
     let minY = spawnY;
     let apexIndex = -1;
     for (let i = 0; i < run.states.length; i++) {
@@ -209,13 +242,13 @@ describe('跳躍、重力、滿跳高度與可變跳躍截斷（GDD 第 10.1 節
       }
     }
     const peakHeightFixed = spawnY - minY;
-    expect(peakHeightFixed).toBe(63360);
-    expect(apexIndex).toBe(43); // 第 44 幀（0-indexed 43）vy = -64 到達最高點
-    expect(run.states[44].player.vy).toBe(0);
+    expect(peakHeightFixed).toBe(expectedRise);
+    expect(apexIndex).toBe(expectedApexIndex);
+    expect(run.states[expectedApexIndex + 1].player.vy).toBe(0);
 
-    // 下落速度受 maxFallSpeed (2560) 上限夾制
+    // 下落速度受 maxFallSpeed 上限夾制
     for (let i = 0; i < run.states.length; i++) {
-      expect(run.states[i].player.vy).toBeLessThanOrEqual(goldenConfig.player.move.maxFallSpeed);
+      expect(run.states[i].player.vy).toBeLessThanOrEqual(maxFallSpeed);
     }
 
     // 最後應已落回地面且狀態回到 Idle
@@ -225,7 +258,7 @@ describe('跳躍、重力、滿跳高度與可變跳躍截斷（GDD 第 10.1 節
     expect(run.state.player.state).toBe('Idle');
   });
 
-  it('高空自由落體必受最大落速 2560 夾制且不穿透地板', () => {
+  it('高空自由落體必受最大落速 maxFallSpeed 夾制且不穿透地板', () => {
     const { world, floorTopY } = createTestWorld();
     const initial = createInitialSimState(
       goldenConfig,
@@ -234,6 +267,8 @@ describe('跳躍、重力、滿跳高度與可變跳躍截斷（GDD 第 10.1 節
       world,
     );
     expect(initial.player.state).toBe('Air');
+    const { gravity, maxFallSpeed } = goldenConfig.player.move;
+    const framesToTerminal = Math.ceil(maxFallSpeed / gravity);
 
     const run = runFrames(
       initial,
@@ -242,37 +277,45 @@ describe('跳躍、重力、滿跳高度與可變跳躍截斷（GDD 第 10.1 節
       world,
     );
 
-    // 40 幀自由落體後達到 40 * 64 = 2560，後續保持 2560 直到著地
-    expect(run.states[39].player.vy).toBe(2560);
-    expect(run.states[40].player.vy).toBe(2560);
+    expect(run.states[framesToTerminal - 1].player.vy).toBe(maxFallSpeed);
+    expect(run.states[framesToTerminal].player.vy).toBe(maxFallSpeed);
     expect(run.state.player.onGround).toBe(true);
     expect(run.state.player.y).toBe(floorTopY - goldenConfig.player.hitbox.height);
   });
 
-  it('上升中放開跳鍵觸發可變跳躍截斷：vy 設為 -1024、高度顯著低於滿跳，且僅截斷一次', () => {
+  it('上升中放開跳鍵觸發可變跳躍截斷：vy 設為 jumpCutVelocity、高度顯著低於滿跳，且僅截斷一次', () => {
     const { world, floorTopY } = createTestWorld();
     const spawnY = floorTopY - goldenConfig.player.hitbox.height;
     const initial = createInitialSimState(goldenConfig, 5, { x: pxToFixed(400), y: spawnY }, world);
+    const { jumpVelocity, jumpCutVelocity, gravity } = goldenConfig.player.move;
 
     // 第 0 幀按跳，第 1 幀即放開跳鍵
     const masks: InputMask[] = [INPUT_BITS.JUMP, ...Array<InputMask>(60).fill(INPUT_MASK_NONE)];
     const shortHop = runFrames(initial, masks, goldenConfig, world);
 
-    // 第 0 幀起跳 vy = -2816；第 1 幀放開跳鍵立即截斷為 jumpCutVelocity (-1024)
-    expect(shortHop.states[0].player.vy).toBe(-2816);
+    // 第 0 幀起跳 vy = jumpVelocity；第 1 幀放開跳鍵立即截斷為 jumpCutVelocity
+    expect(shortHop.states[0].player.vy).toBe(jumpVelocity);
     expect(shortHop.states[0].player.jumpCutApplied).toBe(false);
-    expect(shortHop.states[1].player.vy).toBe(goldenConfig.player.move.jumpCutVelocity);
+    expect(shortHop.states[1].player.vy).toBe(jumpCutVelocity);
     expect(shortHop.states[1].player.jumpCutApplied).toBe(true);
 
-    // 截斷後最高點遠低於滿跳 63360
+    // 計算理論短跳與滿跳高度
+    let expectedShortRise = -jumpVelocity;
+    for (let vy = jumpCutVelocity; vy < 0; vy += gravity) {
+      expectedShortRise += -vy;
+    }
+    let expectedFullRise = 0;
+    for (let vy = jumpVelocity; vy < 0; vy += gravity) {
+      expectedFullRise += -vy;
+    }
+
     let minY = spawnY;
     for (const s of shortHop.states) {
       if (s.player.y < minY) minY = s.player.y;
     }
     const shortHeight = spawnY - minY;
-    // 第 0 幀 -2816 + 第 1..16 幀 (-1024..-64，和為 64*16*17/2 = 8704) = 11520 定點單位（45 px）
-    expect(shortHeight).toBe(11520);
-    expect(shortHeight).toBeLessThan(63360);
+    expect(shortHeight).toBe(expectedShortRise);
+    expect(shortHeight).toBeLessThan(expectedFullRise);
 
     // 驗證「只截斷一次」：假設某測試狀態 vy 已被截斷過一次（jumpCutApplied = true），再放開跳鍵不會再次截斷
     const alreadyCutState: SimState = {
@@ -285,11 +328,11 @@ describe('跳躍、重力、滿跳高度與可變跳躍截斷（GDD 第 10.1 節
       },
     };
     const afterSecondRelease = step(alreadyCutState, INPUT_MASK_NONE, goldenConfig, { world });
-    // 不應再被截斷為 -1024，而是照常受重力 -2000 + 64 = -1936
-    expect(afterSecondRelease.state.player.vy).toBe(-1936);
+    // 不應再被截斷為 jumpCutVelocity，而是照常受重力 -2000 + gravity
+    expect(afterSecondRelease.state.player.vy).toBe(-2000 + gravity);
   });
 
-  it('空中水平移動依 airAccel (64) 加速、無輸入依 airDecel (32) 減速', () => {
+  it('空中水平移動依 airAccel 加速、無輸入依 airDecel 減速', () => {
     const { world } = createTestWorld();
     const initial = createInitialSimState(
       goldenConfig,
@@ -297,6 +340,7 @@ describe('跳躍、重力、滿跳高度與可變跳躍截斷（GDD 第 10.1 節
       { x: pxToFixed(450), y: pxToFixed(50) },
       world,
     );
+    const { maxRunSpeed, airAccel, airDecel } = goldenConfig.player.move;
 
     const accelRun = runFrames(
       initial,
@@ -304,7 +348,13 @@ describe('跳躍、重力、滿跳高度與可變跳躍截斷（GDD 第 10.1 節
       goldenConfig,
       world,
     );
-    expect(accelRun.states.map((s) => s.player.vx)).toEqual([64, 128, 192, 256]);
+    const expectedAccel: number[] = [];
+    let simVx = 0;
+    for (let k = 0; k < 4; k++) {
+      simVx = Math.min(maxRunSpeed, simVx + airAccel);
+      expectedAccel.push(simVx);
+    }
+    expect(accelRun.states.map((s) => s.player.vx)).toEqual(expectedAccel);
 
     const decelRun = runFrames(
       accelRun.state,
@@ -312,7 +362,12 @@ describe('跳躍、重力、滿跳高度與可變跳躍截斷（GDD 第 10.1 節
       goldenConfig,
       world,
     );
-    expect(decelRun.states.map((s) => s.player.vx)).toEqual([224, 192, 160, 128]);
+    const expectedDecel: number[] = [];
+    for (let k = 0; k < 4; k++) {
+      simVx = Math.max(0, simVx - airDecel);
+      expectedDecel.push(simVx);
+    }
+    expect(decelRun.states.map((s) => s.player.vx)).toEqual(expectedDecel);
   });
 });
 
@@ -412,15 +467,14 @@ describe('土狼時間 6F 與跳躍緩衝 6F（GDD 第 10.6 節）', () => {
     const { world, floorTopY } = createTestWorld();
     const groundY = floorTopY - goldenConfig.player.hitbox.height;
 
-    // 建立「下落中且距地面 5 幀著地」的狀態（vy = 1024 固定下墜，重力會加速，實測計算著地所需幀數）
-    // 令玩家位於地面上方，從靜止自由落體：
-    // 幀 1: dy=64, 幀 2: dy=128, 幀 3: dy=192, 幀 4: dy=256, 幀 5: dy=320（累計 960）
-    // 幀 6: dy=384（累計 1344）
-    // 情境 A：距地 900 定點單位 → 第 5 幀著地，第 6 幀（緩衝第 6 幀，TTL=1）仍應成功起跳！
+    // 依 gravity 推導自由落體累計位移：
+    // 第 5 幀累計 = 15 * gravity；第 6 幀累計 = 21 * gravity
+    const g = goldenConfig.player.move.gravity;
+    const distWithin = 15 * g - Math.floor(g / 2); // 第 4 幀未著地（10g < distWithin），第 5 幀著地（15g >= distWithin）
     const startWithinBuffer = createInitialSimState(
       goldenConfig,
       8,
-      { x: pxToFixed(450), y: groundY - 900 },
+      { x: pxToFixed(450), y: groundY - distWithin },
       world,
     );
     const runWithin = runFrames(
@@ -441,11 +495,12 @@ describe('土狼時間 6F 與跳躍緩衝 6F（GDD 第 10.6 節）', () => {
     expect(runWithin.states[5].player.vy).toBe(goldenConfig.player.move.jumpVelocity);
     expect(runWithin.states[5].inputBuffer.action).toBeNull();
 
-    // 情境 B：距地 1300 定點單位 → 第 6 幀才著地，幀末緩衝 TTL 1 -> 0 失效，第 7 幀不應起跳！
+    // 情境 B：第 6 幀才著地，幀末緩衝 TTL 1 -> 0 失效，第 7 幀不應起跳！
+    const distExpired = 21 * g - Math.floor(g / 2); // 第 5 幀未著地（15g < distExpired），第 6 幀著地（21g >= distExpired）
     const startExpiredBuffer = createInitialSimState(
       goldenConfig,
       9,
-      { x: pxToFixed(450), y: groundY - 1300 },
+      { x: pxToFixed(450), y: groundY - distExpired },
       world,
     );
     const runExpired = runFrames(
@@ -485,27 +540,35 @@ describe('貼牆滑落與蹬牆跳（GDD 第 10.1 節，白盒 M1 必做）', ()
     expect(isPlayerWallSliding(againstRightWall.player, 1)).toBe(true);
     expect(isPlayerWallSliding(againstRightWall.player, 0)).toBe(false);
 
-    // 持續按住右鍵（朝牆）下落 20 幀：落速從 64 遞增到 512 後恆定在 512
+    // 持續按住右鍵（朝牆）下落 20 幀：落速依 gravity 遞增到 wallSlideMaxFallSpeed 後恆定
+    const { gravity, wallSlideMaxFallSpeed } = goldenConfig.player.move;
+    const framesToSlideCap = Math.ceil(wallSlideMaxFallSpeed / gravity);
     const slideRun = runFrames(
       againstRightWall,
       Array<InputMask>(20).fill(INPUT_BITS.RIGHT),
       goldenConfig,
       world,
     );
-    expect(slideRun.states[7].player.vy).toBe(512);
-    for (let i = 7; i < slideRun.states.length; i++) {
-      expect(slideRun.states[i].player.vy).toBe(goldenConfig.player.move.wallSlideMaxFallSpeed);
+    expect(slideRun.states[framesToSlideCap - 1].player.vy).toBe(wallSlideMaxFallSpeed);
+    for (let i = framesToSlideCap - 1; i < slideRun.states.length; i++) {
+      expect(slideRun.states[i].player.vy).toBe(wallSlideMaxFallSpeed);
       expect(slideRun.states[i].player.onWallRight).toBe(true);
     }
 
-    // 放開右鍵（不按方向）：貼牆滑落解除，重力恢復加速超過 512
+    // 放開右鍵（不按方向）：貼牆滑落解除，重力恢復加速超過 wallSlideMaxFallSpeed
     const freeFall = runFrames(
       slideRun.state,
       Array<InputMask>(5).fill(INPUT_MASK_NONE),
       goldenConfig,
       world,
     );
-    expect(freeFall.states.map((s) => s.player.vy)).toEqual([576, 640, 704, 768, 832]);
+    expect(freeFall.states.map((s) => s.player.vy)).toEqual([
+      wallSlideMaxFallSpeed + gravity,
+      wallSlideMaxFallSpeed + gravity * 2,
+      wallSlideMaxFallSpeed + gravity * 3,
+      wallSlideMaxFallSpeed + gravity * 4,
+      wallSlideMaxFallSpeed + gravity * 5,
+    ]);
   });
 
   it('貼左牆與右牆蹬牆跳：賦予精確離牆水平初速 (±1280) 與垂直初速 (-2560)，並更新朝向', () => {
@@ -583,9 +646,13 @@ describe('貼牆滑落與蹬牆跳（GDD 第 10.1 節，白盒 M1 必做）', ()
     expect(runToward.states[7].player.wallJumpLockFrames).toBe(0);
     expect(runToward.states[7].player.wallJumpLockDir).toBe(0);
 
-    // 第 9 幀（索引 8）：鎖定已解除，按住右（朝牆）立刻以 airAccel (64) 加速向右，而無輸入僅以 airDecel (32) 衰減
-    expect(runToward.states[8].player.vx).toBe(runToward.states[7].player.vx + 64);
-    expect(runNeutral.states[8].player.vx).toBe(runNeutral.states[7].player.vx + 32);
+    // 第 9 幀（索引 8）：鎖定已解除，按住右（朝牆）立刻以 airAccel 加速向右，而無輸入依 airDecel 向 0 衰減
+    const { airAccel, airDecel } = goldenConfig.player.move;
+    const prevVx = runToward.states[7].player.vx;
+    expect(runToward.states[8].player.vx).toBe(prevVx + airAccel);
+    expect(runNeutral.states[8].player.vx).toBe(
+      prevVx < 0 ? Math.min(0, prevVx + airDecel) : Math.max(0, prevVx - airDecel),
+    );
     expect(runToward.states[8].player.vx).toBeGreaterThan(runNeutral.states[8].player.vx);
     expect(runToward.states[8].player.facing).toBe(1);
   });

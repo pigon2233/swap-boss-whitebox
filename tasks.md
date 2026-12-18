@@ -82,6 +82,50 @@
 
 ---
 
+## 關卡 C 手感、原創回饋與鏡頭迭代（M1.5）
+
+### T-11B　空洞騎士／九日手感數值包與確定性 Hitstop 頓幀
+- 指派：agy（Antigravity 主力）
+- 允許檔案：`config/tunables.json`、`tests/fixtures/golden-tunables.json`、`src/sim/**`、`tests/**`（不含 `tests/render-scene.test.ts`）、`logs/T-11B.md`
+- 做什麼：
+  1. 套用空洞騎士／九日手感數值包至 `config/tunables.json` 與 `tests/fixtures/golden-tunables.json`：
+     - `player.move`：`maxRunSpeed: 1408`、`groundAccel: 704`、`groundDecel: 704`、`airAccel: 512`、`airDecel: 384`、`gravity: 128`、`maxFallSpeed: 3328`、`jumpVelocity: -2816`、`jumpCutVelocity: -640`
+     - `melee`：`startupFrames: 2`、`activeFrames: 4`、`recoveryFrames: 7`
+     - `dash`：`iDash.recoveryFrames: 1`、`normalDash.recoveryFrames: 1`
+     - 新增 `feedback` 區塊（全整數，於 `src/sim/config.ts` 補齊型別與正整數驗證）：`hitstopMeleeFrames: 3`、`hitstopFinisherFrames: 5`、`hitstopHurtFrames: 6`、`cameraZoomPercent: 175`
+  2. 於 `src/sim/` 實作純整數確定性 `hitstopFrames`（初始 0，納入 `hashSimState` 與 `tests/replay.test.ts` 全欄位涵蓋測試，重置歸 0）：平 A 命中 1/2 段觸發 3F、3 段收尾觸發 5F、玩家真正扣血受擊觸發 6F（取 `Math.max` 不被短頓幀覆蓋）；頓幀期間凍結物理位移、狀態計時與冷卻倒數，但照常讀取本幀輸入寫入 6F 輸入緩衝（絕不吃鍵）。
+  3. 嚴守 `src/sim/` 零浮點數字面值與零非確定性 API，新增 `tests/hitstop.test.ts`，調整受舊初值寫死影響的測試，執行 `npm run golden:update` 同步黃金重播並寫 `logs/T-11B.md`。
+- 驗收方式：`npm run typecheck && npm run test && npm run build` 100% 通過；`src/sim/` 禁用 API 與浮點字面值掃描均為 0。
+- 依賴：T-11
+- 狀態：- [x] 完成
+
+### T-11C　原創換位向視覺回饋與 1.75× 放大跟隨鏡頭
+- 指派：agy（Antigravity 主力）
+- 允許檔案：`src/render/**`、`tests/render-scene.test.ts`、`logs/T-11C.md`
+- 做什麼：
+  1. 依 `config.feedback.cameraZoomPercent`（175 = 1.75×）於渲染層實作跟隨玩家中心並嚴格夾限在房間邊界（`room.bounds`）內的放大鏡頭（絕不動模擬層碰撞尺寸）。
+  2. 繪製深色調白盒背景（`#161a24`）＋64px 細格線／256px 主參考線＋高對比平台／地板／牆壁與頂部高光邊線。
+  3. 實作原創換位向回饋（零 `Math.random`、純視覺狀態存於渲染器內部閉包、嚴禁回寫模擬狀態）：
+     - 定向拉扯微震（Directional Kick）：平 A 順揮刀方向推 3px 回彈、換位沿「原位→目標點」拉扯 4px 回彈、受擊沿擊退方向震 6px。
+     - 換位空間折疊視覺：原位 8F 漸隱青色剝離殘影框、原位↔目標點 10F 漸隱雙向折疊光束、傳送 4F 收縮對焦框（F1–2 高亮原位、F3–4 切換高亮目標點）。
+     - 三段平 A 漸進斬擊弧（1 段薄冷白、2 段厚亮青、3 段金色重斬寬弧）。
+  4. 更新 `tests/render-scene.test.ts` 驗證 1.75× 縮放、格線、地形／玩家正寬高繪製、鏡頭夾限與不回寫狀態，並寫 `logs/T-11C.md`。
+- 驗收方式：`npm run typecheck && npm run test && npm run build` 100% 通過；`src/render/` 零 `Math.random`、零回寫模擬狀態。
+- 依賴：T-11B
+- 狀態：- [ ] 待做
+
+### T-11D　核心玩法邏輯硬核審查與邊界修正
+- 指派：claude（Claude Code 核心審查／除錯）
+- 允許檔案：`src/sim/**`、`src/render/**`、`tests/**`、`config/tunables.json`、`tests/fixtures/golden-tunables.json`、`tests/golden/**`、`docs/gdd.md`、`docs/decisions.md`、`tasks.md`、`logs/T-11D.md`
+- 做什麼：
+  1. 嚴格審查 T-11B 與 T-11C 的核心玩法邏輯邊界：Hitstop 與 6F 輸入緩衝互動、Hitstop 與 4F 換位 F1–2／F3–4 受擊框切換、平 A 邊走邊跳與朝向鎖定互動、下劈命中回彈與可變跳高截斷邊界、定點數溢位、純模擬確定性、渲染／模擬零污染分離。
+  2. 修正抓到的真實缺陷並補齊回歸測試；更新 `docs/gdd.md`（v0.11）、`docs/decisions.md`、`logs/T-11D.md`，並將 T-11B／T-11C／T-11D 狀態勾選完成。
+- 驗收方式：`npm run typecheck && npm run test && npm run build` 100% 通過；純模擬與渲染分離掃描全為 0。
+- 依賴：T-11C
+- 狀態：- [ ] 待做
+
+---
+
 ## M2｜五招木樁 Boss、除錯工具、H1–H3 遙測
 
 ### T-12　資料驅動的五招原型木樁 Boss

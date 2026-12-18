@@ -544,9 +544,10 @@ describe('Dead 與白盒重置清除全部紀錄點（GDD 第 2.1、10.8 節與�
     expect(afterHurt.player.state).toBe('HurtStun');
     expect(afterHurt.markers).toHaveLength(2);
 
-    // 2. 等無敵幀歸零後再給致命傷進入 Dead：當幀清除全部紀錄點並重設冷卻與 nextMarkerId
+    // 2. 等頓幀與無敵幀歸零後再給致命傷進入 Dead：當幀清除全部紀錄點並重設冷卻與 nextMarkerId
     const readyForFatal: SimState = {
       ...afterHurt,
+      hitstopFrames: 0,
       player: {
         ...afterHurt.player,
         invulnFrames: 0,
@@ -566,10 +567,12 @@ describe('Dead 與白盒重置清除全部紀錄點（GDD 第 2.1、10.8 節與�
     expect(afterDead.nextMarkerId).toBe(INITIAL_MARKER_ID);
     expect(afterDead.player.placeMarkerCooldownFrames).toBe(0);
 
-    // 3. Dead 滿 60F 自動重置後同樣無紀錄點、冷卻為 0
+    // 3. 受擊頓幀（hitstopHurtFrames）＋ Dead 滿 60F 自動重置後同樣無紀錄點、冷卻為 0
     const afterAutoReset = runFrames(
       afterDead,
-      Array<InputMask>(goldenConfig.whitebox.deathResetFrames).fill(INPUT_MASK_NONE),
+      Array<InputMask>(
+        goldenConfig.feedback.hitstopHurtFrames + goldenConfig.whitebox.deathResetFrames,
+      ).fill(INPUT_MASK_NONE),
       goldenConfig,
       { world },
     ).state;

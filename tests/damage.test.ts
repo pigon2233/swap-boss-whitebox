@@ -197,8 +197,26 @@ describe('65F 無敵期間忽略命中與同一 AttackInstanceID 去重（GDD �
     expect(state.player.hp).toBe(3);
     expect(state.player.invulnFrames).toBe(65);
     expect(state.player.hitAttackInstanceIds).toEqual([100]);
+    expect(state.hitstopFrames).toBe(goldenConfig.feedback.hitstopHurtFrames);
 
-    // 後續連續 65 幀（第 1..65 幀），每幀都注入全新 AttackInstanceID 的重疊傷害源：全部必須被忽略
+    // 受擊頓幀（hitstopHurtFrames）期間：無敵計數、硬直幀數與血量皆凍結，再注入傷害來源亦忽略
+    for (let h = 1; h <= goldenConfig.feedback.hitstopHurtFrames; h++) {
+      const hitDuringHitstop = createFakeHitOnPlayer(state.player, {
+        damage: 1,
+        attackInstanceId: 900 + h,
+        side: 'left',
+      });
+      state = step(state, INPUT_MASK_NONE, goldenConfig, {
+        world,
+        damageSources: [hitDuringHitstop],
+      }).state;
+      expect(state.player.hp).toBe(3);
+      expect(state.player.invulnFrames).toBe(goldenConfig.damage.hitInvulnFrames);
+      expect(state.player.stateFrame).toBe(0);
+    }
+    expect(state.hitstopFrames).toBe(0);
+
+    // 後續連續 65 個活動幀（第 1..65 幀），每幀都注入全新 AttackInstanceID 的重疊傷害源：全部必須被忽略
     for (let f = 1; f <= goldenConfig.damage.hitInvulnFrames; f++) {
       const followUpHit = createFakeHitOnPlayer(state.player, {
         damage: 1,
@@ -258,8 +276,10 @@ describe('65F 無敵期間忽略命中與同一 AttackInstanceID 去重（GDD �
     }).state;
     expect(state.player.hp).toBe(4);
 
-    // 推進 70 幀讓 65F 無敵完全結束
-    for (let i = 0; i < 70; i++) {
+    // 推進受擊頓幀＋65F 無敵＋緩衝幀讓無敵完全結束
+    const waitFrames =
+      goldenConfig.feedback.hitstopHurtFrames + goldenConfig.damage.hitInvulnFrames + 5;
+    for (let i = 0; i < waitFrames; i++) {
       state = step(state, INPUT_MASK_NONE, goldenConfig, { world }).state;
     }
     expect(state.player.invulnFrames).toBe(0);
@@ -316,10 +336,23 @@ describe('硬直 20F 期間不可操作、擊退衰減與硬直結束緩衝消�
     expect(hurtStart.player.vx).toBe(-1536);
     expect(hurtStart.player.vy).toBe(-1024);
 
-    // 比較兩條分支：分支 A 在 20F 硬直中狂按右鍵＋跳鍵；分支 B 完全不按鍵
+    // 比較兩條分支：分支 A 在頓幀與 20F 硬直中狂按右鍵＋跳鍵；分支 B 完全不按鍵
     let branchInput = hurtStart;
     let branchNeutral = hurtStart;
     const vxHistory: number[] = [];
+
+    // 先度過受擊頓幀（hitstopHurtFrames），頓幀期間物理與硬直計時完全凍結
+    for (let h = 1; h <= goldenConfig.feedback.hitstopHurtFrames; h++) {
+      const spamMask: InputMask =
+        h % 2 === 1 ? INPUT_BITS.RIGHT | INPUT_BITS.JUMP : INPUT_BITS.LEFT;
+      branchInput = step(branchInput, spamMask, goldenConfig, { world }).state;
+      branchNeutral = step(branchNeutral, INPUT_MASK_NONE, goldenConfig, { world }).state;
+      expect(branchInput.player.state).toBe('HurtStun');
+      expect(branchInput.player.x).toBe(hurtStart.player.x);
+      expect(branchInput.player.y).toBe(hurtStart.player.y);
+      expect(branchInput.player.vx).toBe(hurtStart.player.vx);
+      expect(branchInput.player.vy).toBe(hurtStart.player.vy);
+    }
 
     for (let f = 1; f <= goldenConfig.damage.hurtStunFrames; f++) {
       // 交替按鍵以持續產生按下邊緣，驗證硬直中完全不可操作
@@ -339,8 +372,14 @@ describe('硬直 20F 期間不可操作、擊退衰減與硬直結束緩衝消�
       expect(branchInput.player.facing).toBe(1);
     }
 
-    // 驗證水平速度每幀以 groundDecel (256) 向 0 衰減：-1280, -1024, -768, -512, -256, 0, ...
-    expect(vxHistory.slice(0, 7)).toEqual([-1280, -1024, -768, -512, -256, 0, 0]);
+    // 驗證水平速度每幀以 groundDecel 向 0 衰減
+    const expectedVxHistory: number[] = [];
+    let simVx = -goldenConfig.damage.knockbackHorizontalSpeed;
+    for (let k = 0; k < 7; k++) {
+      simVx = Math.min(0, simVx + goldenConfig.player.move.groundDecel);
+      expectedVxHistory.push(simVx);
+    }
+    expect(vxHistory.slice(0, 7)).toEqual(expectedVxHistory);
     // 20F 後應仍保留剛好 45F 可操作無敵（65 - 20 = 45）
     expect(branchNeutral.player.invulnFrames).toBe(45);
     expect(branchNeutral.player.stateFrame).toBe(goldenConfig.damage.hurtStunFrames);
@@ -383,6 +422,12 @@ describe('硬直 20F 期間不可操作、擊退衰減與硬直結束緩衝消�
         }),
       ],
     }).state;
+
+    // 先跑完受擊頓幀（hitstopHurtFrames）
+    for (let h = 1; h <= quickLandConfig.feedback.hitstopHurtFrames; h++) {
+      state = step(state, INPUT_MASK_NONE, quickLandConfig, { world }).state;
+      expect(state.player.state).toBe('HurtStun');
+    }
 
     // 跑完 20F 硬直，在第 18 幀（距硬直結束剩 3 幀，位於 6F 緩衝窗口內）按下 JUMP
     for (let f = 1; f <= quickLandConfig.damage.hurtStunFrames; f++) {
@@ -501,8 +546,16 @@ describe('HP 歸零進 Dead、Dead 鎖定輸入、inCombat 與白盒重置（GDD
     }).state;
     expect(state.player.state).toBe('Dead');
     expect(state.player.stateFrame).toBe(0);
+    expect(state.hitstopFrames).toBe(goldenConfig.feedback.hitstopHurtFrames);
 
-    // 經過 59 幀（第 1..59 幀）：全程仍應處於 Dead 且未重置
+    // 先經過受擊頓幀（hitstopHurtFrames），期間 Dead 與 stateFrame 皆凍結
+    for (let h = 1; h <= goldenConfig.feedback.hitstopHurtFrames; h++) {
+      state = step(state, INPUT_MASK_NONE, goldenConfig, { world }).state;
+      expect(state.player.state).toBe('Dead');
+      expect(state.player.stateFrame).toBe(0);
+    }
+
+    // 經過 59 個活動幀（第 1..59 幀）：全程仍應處於 Dead 且未重置
     for (let f = 1; f < goldenConfig.whitebox.deathResetFrames; f++) {
       state = step(state, INPUT_MASK_NONE, goldenConfig, { world }).state;
       expect(state.player.state).toBe('Dead');
@@ -667,7 +720,11 @@ describe('參數驅動、純函式不變性與確定性驗證', () => {
     expect(state.player.vy).toBe(-512);
     expect(state.player.invulnFrames).toBe(7);
 
-    // 硬直滿 4F 後第 5 幀即恢復可操作，無敵共 7F
+    // 先跑完受擊頓幀，再驗證硬直滿 4F 後第 5 幀即恢復可操作，無敵共 7F
+    for (let h = 1; h <= customConfig.feedback.hitstopHurtFrames; h++) {
+      state = step(state, INPUT_MASK_NONE, customConfig, { world }).state;
+      expect(state.player.state).toBe('HurtStun');
+    }
     for (let f = 1; f <= 4; f++) {
       state = step(state, INPUT_MASK_NONE, customConfig, { world }).state;
       expect(state.player.state).toBe('HurtStun');
@@ -676,7 +733,7 @@ describe('參數驅動、純函式不變性與確定性驗證', () => {
     expect(state.player.state).not.toBe('HurtStun');
     expect(state.player.invulnFrames).toBe(2);
 
-    // 跑完剩餘 2F 無敵，給予 2 點致命傷驗證 5F 自動重置
+    // 跑完剩餘 2F 無敵，給予 2 點致命傷驗證頓幀後 5F 自動重置
     state = step(state, INPUT_MASK_NONE, customConfig, { world }).state;
     state = step(state, INPUT_MASK_NONE, customConfig, { world }).state;
     expect(state.player.invulnFrames).toBe(0);
@@ -693,6 +750,10 @@ describe('參數驅動、純函式不變性與確定性驗證', () => {
     }).state;
     expect(state.player.state).toBe('Dead');
 
+    for (let h = 1; h <= customConfig.feedback.hitstopHurtFrames; h++) {
+      state = step(state, INPUT_MASK_NONE, customConfig, { world }).state;
+      expect(state.player.state).toBe('Dead');
+    }
     for (let f = 1; f < 5; f++) {
       state = step(state, INPUT_MASK_NONE, customConfig, { world }).state;
       expect(state.player.state).toBe('Dead');

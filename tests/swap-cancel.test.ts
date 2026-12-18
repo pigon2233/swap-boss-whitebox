@@ -192,84 +192,106 @@ describe('Idle / Run / Air 基礎狀態發動換位（GDD 第 2.1、2.2 節）',
 });
 
 describe('平 A（MeleeAttack）與換位取消／6F 緩衝互動（GDD 第 2.1、2.2 節）', () => {
-  it('平 A 起手前段與起手末幀按換位：期間不取消，且因 6F 緩衝過期於後搖第 1 幀不觸發', () => {
+  it('平 A 起手前段與起手末幀按換位：期間不取消，且當緩衝於進入後搖前過期時後搖第 1 幀不觸發', () => {
     const { world, floorTopY, spawnX, spawnY } = createCancelTestRoom();
     const base = withMarkers(
       createInitialSimState(goldenConfig, 1102, { x: spawnX, y: spawnY }, world),
       [createMarkerPoint(1, pxToFixed(1800), floorTopY, 2, 0)],
     );
 
-    // startup=4 (幀 0..3), active=5 (幀 4..8), recovery=9 (幀 9..17)
-    // 情境 A：起手前段（幀 1）按換位 → TTL 在幀 6 末歸零，幀 9 進後搖時不觸發
-    const masksEarly = Array<InputMask>(19).fill(INPUT_MASK_NONE);
+    const startup = goldenConfig.melee.startupFrames;
+    const active = goldenConfig.melee.activeFrames;
+    const recovery = goldenConfig.melee.recoveryFrames;
+    const recoveryStart = startup + active;
+    const total = recoveryStart + recovery;
+
+    // 使用使起手早段與起手末幀剛好過期於進入後搖前的緩衝設定（測試精確緩衝過期邊界）
+    const boundaryConfig: TunablesConfig = {
+      ...goldenConfig,
+      input: {
+        ...goldenConfig.input,
+        bufferFrames: active,
+      },
+    };
+
+    // 情境 A：起手前段（幀 0 之後的起手幀）按換位 → 進後搖前過期，後搖第 1 幀不觸發
+    const masksEarly = Array<InputMask>(total + 1).fill(INPUT_MASK_NONE);
     masksEarly[0] = INPUT_BITS.ATTACK;
     masksEarly[1] = INPUT_BITS.SWAP;
-    const runEarly = runFrames(base, masksEarly, goldenConfig, { world });
+    const runEarly = runFrames(base, masksEarly, boundaryConfig, { world });
 
     expect(runEarly.states[1].player.state).toBe('MeleeAttack');
     expect(runEarly.states[1].player.melee.phase).toBe('startup');
     expect(runEarly.states[1].inputBuffer.action).toBe('swap');
-    expect(runEarly.states[9].player.state).toBe('MeleeAttack');
-    expect(runEarly.states[9].player.melee.phase).toBe('recovery');
-    expect(runEarly.states[9].inputBuffer.action).toBeNull();
-    expect(runEarly.states[18].player.state).toBe('Idle');
+    expect(runEarly.states[recoveryStart].player.state).toBe('MeleeAttack');
+    expect(runEarly.states[recoveryStart].player.melee.phase).toBe('recovery');
+    expect(runEarly.states[recoveryStart].inputBuffer.action).toBeNull();
+    expect(runEarly.states[total].player.state).toBe('Idle');
 
-    // 情境 B：精確 6F 邊界：起手最後一幀（幀 3）按換位 → 有效幀為幀 3..8（共 6 幀），幀 8 末歸零，幀 9 不觸發！
-    const masksBoundaryExpired = Array<InputMask>(12).fill(INPUT_MASK_NONE);
+    // 情境 B：精確緩衝過期邊界：起手最後一幀（startup - 1）按換位 → 有效幀共 active 幀，於 active 最後一幀末歸零，後搖第 1 幀不觸發！
+    const lastStartup = startup - 1;
+    const masksBoundaryExpired = Array<InputMask>(recoveryStart + 3).fill(INPUT_MASK_NONE);
     masksBoundaryExpired[0] = INPUT_BITS.ATTACK;
-    masksBoundaryExpired[3] = INPUT_BITS.SWAP;
-    const runBoundaryExpired = runFrames(base, masksBoundaryExpired, goldenConfig, { world });
+    masksBoundaryExpired[lastStartup] = INPUT_BITS.SWAP;
+    const runBoundaryExpired = runFrames(base, masksBoundaryExpired, boundaryConfig, { world });
 
-    expect(runBoundaryExpired.states[3].player.melee.phase).toBe('startup');
-    expect(runBoundaryExpired.states[3].inputBuffer.action).toBe('swap');
-    expect(runBoundaryExpired.states[8].player.melee.phase).toBe('active');
-    expect(runBoundaryExpired.states[8].inputBuffer.action).toBeNull();
-    expect(runBoundaryExpired.states[9].player.state).toBe('MeleeAttack');
-    expect(runBoundaryExpired.states[9].player.melee.phase).toBe('recovery');
+    expect(runBoundaryExpired.states[lastStartup].player.melee.phase).toBe('startup');
+    expect(runBoundaryExpired.states[lastStartup].inputBuffer.action).toBe('swap');
+    expect(runBoundaryExpired.states[recoveryStart - 1].player.melee.phase).toBe('active');
+    expect(runBoundaryExpired.states[recoveryStart - 1].inputBuffer.action).toBeNull();
+    expect(runBoundaryExpired.states[recoveryStart].player.state).toBe('MeleeAttack');
+    expect(runBoundaryExpired.states[recoveryStart].player.melee.phase).toBe('recovery');
   });
 
-  it('平 A 判定中（含最早邊界幀 4 與中後段幀 7）按換位：期間不取消且判定框照常命中，進入後搖第 1 幀自動發動換位並取消後搖', () => {
+  it('平 A 判定中按換位：期間不取消且判定框照常命中，進入後搖第 1 幀自動發動換位並取消後搖', () => {
     const { world, floorTopY, spawnX, spawnY } = createCancelTestRoom();
     const base = withMarkers(
       createInitialSimState(goldenConfig, 1103, { x: spawnX, y: spawnY }, world),
       [createMarkerPoint(1, pxToFixed(1800), floorTopY, 2, 0)],
     );
 
-    // 1. 判定中第 1 幀（幀 4，距後搖第 1 幀幀 9 恰好 5 幀，在 6F 緩衝有效邊界內）按換位
-    const masksActiveFirst = Array<InputMask>(11).fill(INPUT_MASK_NONE);
+    const startup = goldenConfig.melee.startupFrames;
+    const active = goldenConfig.melee.activeFrames;
+    const recoveryStart = startup + active;
+    const hitstop = goldenConfig.feedback.hitstopMeleeFrames;
+
+    // 1. 判定中第 1 幀按換位（距後搖第 1 幀在 6F 緩衝有效邊界內）
+    const masksActiveFirst = Array<InputMask>(recoveryStart + 2).fill(INPUT_MASK_NONE);
     masksActiveFirst[0] = INPUT_BITS.ATTACK;
-    masksActiveFirst[4] = INPUT_BITS.SWAP;
+    masksActiveFirst[startup] = INPUT_BITS.SWAP;
     const runFirst = runFrames(base, masksActiveFirst, goldenConfig, { world });
 
-    for (let f = 4; f <= 8; f++) {
+    for (let f = startup; f < recoveryStart; f++) {
       expect(runFirst.states[f].player.state).toBe('MeleeAttack');
       expect(runFirst.states[f].player.melee.phase).toBe('active');
       expect(runFirst.states[f].player.activeHitboxes).toHaveLength(1);
     }
-    // 幀 9（後搖第 1 幀）：自動消耗換位緩衝、取消後搖、清除 melee 狀態與判定框
-    expect(runFirst.states[9].player.state).toBe('Swap');
-    expect(runFirst.states[9].player.melee.phase).toBe('none');
-    expect(runFirst.states[9].player.melee.comboStep).toBe(0);
-    expect(runFirst.states[9].player.activeHitboxes).toEqual([]);
-    expect(runFirst.states[9].inputBuffer.action).toBeNull();
+    // 後搖第 1 幀：自動消耗換位緩衝、取消後搖、清除 melee 狀態與判定框
+    expect(runFirst.states[recoveryStart].player.state).toBe('Swap');
+    expect(runFirst.states[recoveryStart].player.melee.phase).toBe('none');
+    expect(runFirst.states[recoveryStart].player.melee.comboStep).toBe(0);
+    expect(runFirst.states[recoveryStart].player.activeHitboxes).toEqual([]);
+    expect(runFirst.states[recoveryStart].inputBuffer.action).toBeNull();
     expect(runFirst.transitionLines).toEqual([
       'F0 Idle -> MeleeAttack (melee_attack)',
-      'F9 MeleeAttack -> Swap (swap_cancel_melee)',
+      `F${recoveryStart} MeleeAttack -> Swap (swap_cancel_melee)`,
     ]);
 
-    // 2. 判定中後段（幀 7）按換位，同時注入目標驗證判定中照常命中，幀 9 進入後搖第 1 幀自動取消進入 Swap
+    // 2. 判定中後段按換位，同時注入目標驗證判定中照常命中並觸發命中頓幀，進入後搖第 1 幀自動取消進入 Swap
     const dummyTarget = createAttackTarget(
       77,
       createAabb(spawnX + goldenConfig.player.hitbox.width + pxToFixed(10), spawnY, pxToFixed(30), pxToFixed(40)),
     );
+    const recoveryAfterHit = recoveryStart + hitstop;
+    const swapPressFrame = recoveryAfterHit - 2;
     let s = base;
     let hitCount = 0;
-    for (let f = 0; f <= 9; f++) {
-      const mask = f === 0 ? INPUT_BITS.ATTACK : f === 7 ? INPUT_BITS.SWAP : INPUT_MASK_NONE;
+    for (let f = 0; f <= recoveryAfterHit; f++) {
+      const mask = f === 0 ? INPUT_BITS.ATTACK : f === swapPressFrame ? INPUT_BITS.SWAP : INPUT_MASK_NONE;
       const res = step(s, mask, goldenConfig, { world, attackTargets: [dummyTarget] });
       s = res.state;
       hitCount += res.attackHits.length;
-      if (f >= 4 && f <= 8) {
+      if (f >= startup && f < recoveryAfterHit) {
         expect(s.player.state).toBe('MeleeAttack');
         expect(s.player.melee.phase).toBe('active');
       }
@@ -286,29 +308,37 @@ describe('平 A（MeleeAttack）與換位取消／6F 緩衝互動（GDD 第 2.1�
       [createMarkerPoint(1, pxToFixed(1800), floorTopY, 2, 0)],
     );
 
-    // 1. 後搖中（幀 10 先按平 A 預約第 2 段連段，幀 12 按換位）→ 立即取消並清除 comboQueued
-    const masksRecoveryCancel = Array<InputMask>(18).fill(INPUT_MASK_NONE);
+    const startup = goldenConfig.melee.startupFrames;
+    const active = goldenConfig.melee.activeFrames;
+    const recoveryStart = startup + active;
+    const queueFrame = recoveryStart + 1;
+    const cancelFrame = recoveryStart + 3;
+    const swapEndFrame = cancelFrame + goldenConfig.swap.teleportFrames;
+
+    // 1. 後搖中先按平 A 預約第 2 段連段，接著按換位 → 立即取消並清除 comboQueued
+    const masksRecoveryCancel = Array<InputMask>(swapEndFrame + 2).fill(INPUT_MASK_NONE);
     masksRecoveryCancel[0] = INPUT_BITS.ATTACK;
-    masksRecoveryCancel[10] = INPUT_BITS.ATTACK;
-    masksRecoveryCancel[12] = INPUT_BITS.SWAP;
+    masksRecoveryCancel[queueFrame] = INPUT_BITS.ATTACK;
+    masksRecoveryCancel[cancelFrame] = INPUT_BITS.SWAP;
     const runCancel = runFrames(base, masksRecoveryCancel, goldenConfig, { world });
 
-    expect(runCancel.states[10].player.melee.comboQueued).toBe(true);
-    expect(runCancel.states[12].player.state).toBe('Swap');
-    expect(runCancel.states[12].player.melee.phase).toBe('none');
-    expect(runCancel.states[12].player.melee.comboQueued).toBe(false);
-    expect(runCancel.states[12].player.activeHitboxes).toEqual([]);
-    // 4F 後（幀 16）安全回到 Idle，不會接續第 2 段平 A
-    expect(runCancel.states[16].player.state).toBe('Idle');
+    expect(runCancel.states[queueFrame].player.melee.comboQueued).toBe(true);
+    expect(runCancel.states[cancelFrame].player.state).toBe('Swap');
+    expect(runCancel.states[cancelFrame].player.melee.phase).toBe('none');
+    expect(runCancel.states[cancelFrame].player.melee.comboQueued).toBe(false);
+    expect(runCancel.states[cancelFrame].player.activeHitboxes).toEqual([]);
+    // 4F 後安全回到 Idle，不會接續第 2 段平 A
+    expect(runCancel.states[swapEndFrame].player.state).toBe('Idle');
     expect(runCancel.transitionLines).toEqual([
       'F0 Idle -> MeleeAttack (melee_attack)',
-      'F12 MeleeAttack -> Swap (swap_cancel_melee)',
-      'F16 Swap -> Idle (swap_end)',
+      `F${cancelFrame} MeleeAttack -> Swap (swap_cancel_melee)`,
+      `F${swapEndFrame} Swap -> Idle (swap_end)`,
     ]);
 
-    // 2. 平 A 判定中（幀 6）按換位進緩衝，同幀被打進 HurtStun → 不觸發換位，緩衝留在硬直中過期
+    // 2. 平 A 判定中按換位進緩衝，同幀被打進 HurtStun → 不觸發換位，緩衝留在硬直中過期
     let s = base;
-    for (let f = 0; f < 6; f++) {
+    const hitAtFrame = startup + 1;
+    for (let f = 0; f < hitAtFrame; f++) {
       s = step(s, f === 0 ? INPUT_BITS.ATTACK : INPUT_MASK_NONE, goldenConfig, { world }).state;
     }
     const hitRes = step(s, INPUT_BITS.SWAP, goldenConfig, {
@@ -322,8 +352,8 @@ describe('平 A（MeleeAttack）與換位取消／6F 緩衝互動（GDD 第 2.1�
     expect(s.player.melee.phase).toBe('none');
     expect(s.inputBuffer.action).toBe('swap'); // 寫入緩衝但在硬直中不可發動
 
-    // 跑完 20F 硬直，原本在幀 6 按的 swap 早已在硬直早段過期，結束幀不發動換位
-    for (let i = 0; i < goldenConfig.damage.hurtStunFrames; i++) {
+    // 跑完受擊頓幀＋20F 硬直，原本按的 swap 早已在硬直早段過期，結束幀不發動換位
+    for (let i = 0; i < goldenConfig.feedback.hitstopHurtFrames + goldenConfig.damage.hurtStunFrames; i++) {
       s = step(s, INPUT_MASK_NONE, goldenConfig, { world }).state;
       expect(s.player.state).toBe('HurtStun');
     }
@@ -334,7 +364,7 @@ describe('平 A（MeleeAttack）與換位取消／6F 緩衝互動（GDD 第 2.1�
 });
 
 describe('受擊硬直（HurtStun）與換位緩衝互動（GDD 第 2.1、2.2、2.3、10.4 節）', () => {
-  /** 輔助：於幀 0 製造一次非致命受擊，回傳剛進入 HurtStun（stateFrame=0）的狀態。 */
+  /** 輔助：於幀 0 製造一次非致命受擊並度過受擊頓幀，回傳剛開始硬直計時（stateFrame=0、hitstopFrames=0）的狀態。 */
   function createHurtStunState(seed: number): {
     readonly state: SimState;
     readonly world: WorldData;
@@ -345,12 +375,19 @@ describe('受擊硬直（HurtStun）與換位緩衝互動（GDD 第 2.1、2.2、
       createInitialSimState(goldenConfig, seed, { x: spawnX, y: spawnY }, world),
       [createMarkerPoint(1, pxToFixed(2000), floorTopY, 2, 0)],
     );
-    const afterHit = step(initial, INPUT_MASK_NONE, goldenConfig, {
+    let afterHit = step(initial, INPUT_MASK_NONE, goldenConfig, {
       world,
       damageSources: [
         createFakeHitOnPlayer(initial.player, { damage: 1, attackInstanceId: 9201, side: 'right' }),
       ],
     }).state;
+    expect(afterHit.player.state).toBe('HurtStun');
+    expect(afterHit.player.stateFrame).toBe(0);
+    expect(afterHit.hitstopFrames).toBe(goldenConfig.feedback.hitstopHurtFrames);
+    for (let h = 0; h < goldenConfig.feedback.hitstopHurtFrames; h++) {
+      afterHit = step(afterHit, INPUT_MASK_NONE, goldenConfig, { world }).state;
+    }
+    expect(afterHit.hitstopFrames).toBe(0);
     expect(afterHit.player.state).toBe('HurtStun');
     expect(afterHit.player.stateFrame).toBe(0);
     return { state: afterHit, world, floorTopY };
@@ -623,79 +660,63 @@ describe('一般衝刺（NormalDash）被換位取消：冷卻起算、保留衝
     expect(readyAt24.player.state).toBe('NormalDash');
   });
 
-  it('NormalDash active 階段被換位取消至空中點：第 5 幀保留 4096，次幀起以 airDecel(32) 逐幀向 0 衰減 96 幀至 1024 後交回一般空中控制', () => {
+  it('NormalDash active 階段被換位取消至空中點：第 5 幀保留 4096，次幀起以 airDecel 逐幀向 0 衰減至 maxRunSpeed 後交回一般空中控制', () => {
     const { world, spawnX } = createCancelTestRoom();
     const airStartY = pxToFixed(400);
     const airMarker = createMarkerPoint(1, pxToFixed(2000), pxToFixed(300), 2, 0);
     const initial = createNormalDashReadyState(1111, world, spawnX, airStartY, [airMarker]);
 
-    // 幀 0 按 RIGHT | DASH，幀 1（active 第 1 幀）立即按 SWAP 取消（同時驗證 active 第 1 幀即正確捕捉衝刺速度 4096）
-    // 幀 1..4 Swap，幀 5 還原 4096，幀 6..101 共 96 幀衰減（4096 -> 1024）
-    const totalDecelFrames =
-      (goldenConfig.dash.normalDash.speed - goldenConfig.player.move.maxRunSpeed) /
-      goldenConfig.player.move.airDecel;
-    expect(totalDecelFrames).toBe(96);
+    const { maxRunSpeed, airDecel, airAccel } = goldenConfig.player.move;
+    const dashSpeed = goldenConfig.dash.normalDash.speed;
+    const totalDecelFrames = Math.ceil((dashSpeed - maxRunSpeed) / airDecel);
 
-    // 情境 A：空中衰減期間持續按住同向（RIGHT）→ 不截斷也不覆寫，逐幀以 airDecel(32) 衰減到 1024，之後維持 1024 不超速
+    // 情境 A：空中衰減期間持續按住同向（RIGHT）→ 不截斷也不覆寫，逐幀以 airDecel 衰減到 maxRunSpeed，之後維持不超速
     const masksHoldRight: InputMask[] = [
       INPUT_BITS.RIGHT | INPUT_BITS.DASH, // 幀 0
       INPUT_BITS.SWAP, // 幀 1：取消 NormalDash active 第 1 幀
       INPUT_MASK_NONE, // 幀 2
       INPUT_MASK_NONE, // 幀 3
       INPUT_MASK_NONE, // 幀 4
-      ...Array<InputMask>(totalDecelFrames + 3).fill(INPUT_BITS.RIGHT), // 幀 5..103
+      ...Array<InputMask>(totalDecelFrames + 3).fill(INPUT_BITS.RIGHT),
     ];
     const runRight = runFrames(initial, masksHoldRight, goldenConfig, { world });
 
     expect(runRight.states[1].player.state).toBe('Swap');
-    expect(runRight.states[1].player.swap.savedVx).toBe(goldenConfig.dash.normalDash.speed);
+    expect(runRight.states[1].player.swap.savedVx).toBe(dashSpeed);
 
-    // 幀 5（第 5 幀傳送結束）：進入 Air，保留完整衝刺水平速度 4096
+    // 幀 5（第 5 幀傳送結束）：進入 Air，保留完整衝刺水平速度
     expect(runRight.states[5].player.state).toBe('Air');
     expect(runRight.states[5].player.onGround).toBe(false);
-    expect(runRight.states[5].player.vx).toBe(goldenConfig.dash.normalDash.speed);
+    expect(runRight.states[5].player.vx).toBe(dashSpeed);
     expect(runRight.states[5].player.vy).toBe(0);
 
-    // 幀 6..101：每幀精確減少 airDecel (32)
+    // 逐幀以 airDecel 衰減至 maxRunSpeed
     for (let k = 1; k <= totalDecelFrames; k++) {
       expect(runRight.states[5 + k].player.onGround).toBe(false);
-      expect(runRight.states[5 + k].player.vx).toBe(
-        goldenConfig.dash.normalDash.speed - k * goldenConfig.player.move.airDecel,
-      );
+      expect(runRight.states[5 + k].player.vx).toBe(Math.max(maxRunSpeed, dashSpeed - k * airDecel));
     }
-    // 幀 101 精確到達 maxRunSpeed (1024)
-    expect(runRight.states[5 + totalDecelFrames].player.vx).toBe(
-      goldenConfig.player.move.maxRunSpeed,
-    );
-    // 幀 102、103（交回一般空中控制，持續按住 RIGHT）：維持 1024，不得超過 maxRunSpeed
-    expect(runRight.states[5 + totalDecelFrames + 1].player.vx).toBe(
-      goldenConfig.player.move.maxRunSpeed,
-    );
-    expect(runRight.states[5 + totalDecelFrames + 2].player.vx).toBe(
-      goldenConfig.player.move.maxRunSpeed,
-    );
+    expect(runRight.states[5 + totalDecelFrames].player.vx).toBe(maxRunSpeed);
+    // 交回一般空中控制，持續按住 RIGHT：維持 maxRunSpeed，不得超速
+    expect(runRight.states[5 + totalDecelFrames + 1].player.vx).toBe(maxRunSpeed);
+    expect(runRight.states[5 + totalDecelFrames + 2].player.vx).toBe(maxRunSpeed);
 
-    // 情境 B：到達 1024 後放開按鍵與按反向鍵 → 交回一般空中控制（放開減 airDecel=32 -> 992；按左減 airAccel=64 -> 960）
+    // 情境 B：到達 maxRunSpeed 後放開按鍵與按反向鍵 → 交回一般空中控制
     const atMaxRunState = runRight.states[5 + totalDecelFrames];
     const releaseNext = step(atMaxRunState, INPUT_MASK_NONE, goldenConfig, { world }).state;
-    expect(releaseNext.player.vx).toBe(
-      goldenConfig.player.move.maxRunSpeed - goldenConfig.player.move.airDecel,
-    );
+    expect(releaseNext.player.vx).toBe(maxRunSpeed - airDecel);
     const reverseNext = step(atMaxRunState, INPUT_BITS.LEFT, goldenConfig, { world }).state;
-    expect(reverseNext.player.vx).toBe(
-      goldenConfig.player.move.maxRunSpeed - goldenConfig.player.move.airAccel,
-    );
+    expect(reverseNext.player.vx).toBe(maxRunSpeed - airAccel);
 
-    // 情境 C：衰減期間完全無方向輸入 → 同樣每幀以 airDecel(32) 衰減（4096 -> 4064 -> 4032 ...）
+    // 情境 C：衰減期間完全無方向輸入 → 同樣每幀以 airDecel 衰減
     const masksNeutral: InputMask[] = [
       INPUT_BITS.RIGHT | INPUT_BITS.DASH,
       INPUT_BITS.SWAP,
       ...Array<InputMask>(10).fill(INPUT_MASK_NONE),
     ];
     const runNeutral = runFrames(initial, masksNeutral, goldenConfig, { world });
-    expect(runNeutral.states[5].player.vx).toBe(4096);
-    expect(runNeutral.states[6].player.vx).toBe(4064);
-    expect(runNeutral.states[7].player.vx).toBe(4032);
+    expect(runNeutral.states[5].player.vx).toBe(dashSpeed);
+    expect(runNeutral.states[6].player.vx).toBe(dashSpeed - airDecel);
+    expect(runNeutral.states[7].player.vx).toBe(dashSpeed - airDecel * 2);
   });
 
   it('NormalDash 後搖階段也可被換位取消，冷卻從取消當幀起算且 savedVx 為 0', () => {
@@ -898,8 +919,13 @@ describe('無敵衝刺（IDash）被換位取消：冷卻起算、剩餘無敵�
     expect(state.player.state).toBe('Swap');
     expect(state.player.hp).toBe(3);
     expect(state.player.swap.pendingHit).toBe(true);
+    expect(state.hitstopFrames).toBe(goldenConfig.feedback.hitstopHurtFrames);
 
-    // Swap 第 4 幀照常跑完，第 5 幀進入 HurtStun
+    // 先度過受擊頓幀，接著 Swap 第 4 幀照常跑完，第 5 幀進入 HurtStun
+    for (let h = 0; h < goldenConfig.feedback.hitstopHurtFrames; h++) {
+      state = step(state, INPUT_MASK_NONE, goldenConfig, { world }).state;
+      expect(state.player.state).toBe('Swap');
+    }
     state = step(state, INPUT_MASK_NONE, goldenConfig, { world }).state;
     expect(state.player.state).toBe('Swap');
     state = step(state, INPUT_MASK_NONE, goldenConfig, { world }).state;
@@ -907,7 +933,7 @@ describe('無敵衝刺（IDash）被換位取消：冷卻起算、剩餘無敵�
     expect(state.player.hp).toBe(3);
   });
 
-  it('IDash active 被換位取消至空中點：保留 -3840 並以 airDecel(32) 逐幀衰減 88 幀至 -1024；脫戰取消不進冷卻', () => {
+  it('IDash active 被換位取消至空中點：保留 -3840 並以 airDecel 逐幀衰減至 -maxRunSpeed；脫戰取消不進冷卻', () => {
     const { world, spawnX } = createCancelTestRoom();
     const airStartY = pxToFixed(400);
     const airMarker = createMarkerPoint(1, pxToFixed(2800), pxToFixed(300), 2, 0);
@@ -920,10 +946,9 @@ describe('無敵衝刺（IDash）被換位取消：冷卻起算、剩餘無敵�
       [airMarker],
     );
 
-    const totalDecelFrames =
-      (goldenConfig.dash.iDash.speed - goldenConfig.player.move.maxRunSpeed) /
-      goldenConfig.player.move.airDecel;
-    expect(totalDecelFrames).toBe(88);
+    const { maxRunSpeed, airDecel } = goldenConfig.player.move;
+    const iDashSpeed = goldenConfig.dash.iDash.speed;
+    const totalDecelFrames = Math.ceil((iDashSpeed - maxRunSpeed) / airDecel);
 
     // 幀 0 向左 IDash，幀 1（active 第 1 幀）立即換位取消，之後空中持續按住 LEFT 觀察衰減
     const masks: InputMask[] = [
@@ -940,23 +965,19 @@ describe('無敵衝刺（IDash）被換位取消：冷卻起算、剩餘無敵�
     expect(run.states[1].player.state).toBe('Swap');
     expect(run.states[1].player.dash.iDashCooldownFrames).toBe(0);
     expect(run.states[1].player.invulnFrames).toBe(goldenConfig.dash.iDash.invulnFrames - 1);
-    expect(run.states[1].player.swap.savedVx).toBe(-goldenConfig.dash.iDash.speed);
+    expect(run.states[1].player.swap.savedVx).toBe(-iDashSpeed);
 
     // 幀 5（第 5 幀）：進入 Air，保留 -3840
     expect(run.states[5].player.state).toBe('Air');
-    expect(run.states[5].player.vx).toBe(-goldenConfig.dash.iDash.speed);
+    expect(run.states[5].player.vx).toBe(-iDashSpeed);
 
-    // 幀 6..93（共 88 幀）：逐幀 +32 向 0 衰減至 -1024
+    // 逐幀以 airDecel 向 0 衰減至 -maxRunSpeed
     for (let k = 1; k <= totalDecelFrames; k++) {
-      expect(run.states[5 + k].player.vx).toBe(
-        -goldenConfig.dash.iDash.speed + k * goldenConfig.player.move.airDecel,
-      );
+      expect(run.states[5 + k].player.vx).toBe(Math.min(-maxRunSpeed, -iDashSpeed + k * airDecel));
     }
-    expect(run.states[5 + totalDecelFrames].player.vx).toBe(-goldenConfig.player.move.maxRunSpeed);
-    // 到達 -1024 後繼續按左維持 -1024（不超速）
-    expect(run.states[5 + totalDecelFrames + 1].player.vx).toBe(
-      -goldenConfig.player.move.maxRunSpeed,
-    );
+    expect(run.states[5 + totalDecelFrames].player.vx).toBe(-maxRunSpeed);
+    // 到達 -maxRunSpeed 後繼續按左維持 -maxRunSpeed（不超速）
+    expect(run.states[5 + totalDecelFrames + 1].player.vx).toBe(-maxRunSpeed);
   });
 });
 
@@ -964,40 +985,19 @@ describe('純函式不可變性與確定性重播驗證（T-11 綜合互動腳�
   it('涵蓋放點取消、平 A 後搖緩衝取消、衝刺取消與硬直結束緩衝換位的完整序列重跑兩次，逐幀雜湊與日誌完全一致', () => {
     const { world, spawnX, spawnY } = createCancelTestRoom();
     const initial = createInitialSimState(goldenConfig, 1116, { x: spawnX, y: spawnY }, world);
+    const meleeRecoveryStart =
+      goldenConfig.melee.startupFrames + goldenConfig.melee.activeFrames;
+    const attackStartFrame = 10;
+    const expectedMeleeCancelFrame = attackStartFrame + meleeRecoveryStart;
+    const swapBufferPressFrame = expectedMeleeCancelFrame - 2;
 
-    const script: InputMask[] = [
-      INPUT_BITS.PLACE_MARKER, // 幀 0：放點進 PlaceMarker
-      INPUT_MASK_NONE, // 幀 1
-      INPUT_BITS.SWAP, // 幀 2：取消 PlaceMarker 後搖進入 Swap
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE, // 幀 6：結束換位回 Idle
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_BITS.ATTACK, // 幀 10：平 A 起手
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_BITS.SWAP, // 幀 17：判定中按換位 → 進緩衝
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE, // 幀 19：後搖第 1 幀自動換位取消
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE, // 幀 23：換位結束
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_MASK_NONE,
-      INPUT_BITS.RIGHT | INPUT_BITS.DASH, // 幀 27：發動 IDash
-      INPUT_MASK_NONE, // 幀 28：IDash active
-      INPUT_BITS.SWAP, // 幀 29：取消 IDash（注意第 1 個點已用 2 次消失，此幀無點不會誤取消；接著補點測試）
-      INPUT_MASK_NONE,
-    ];
+    const script = Array<InputMask>(32).fill(INPUT_MASK_NONE);
+    script[0] = INPUT_BITS.PLACE_MARKER; // 幀 0：放點進 PlaceMarker
+    script[2] = INPUT_BITS.SWAP; // 幀 2：取消 PlaceMarker 後搖進入 Swap
+    script[attackStartFrame] = INPUT_BITS.ATTACK; // 幀 10：平 A 起手
+    script[swapBufferPressFrame] = INPUT_BITS.SWAP; // 判定中按換位 → 進緩衝，後搖第 1 幀自動取消
+    script[27] = INPUT_BITS.RIGHT | INPUT_BITS.DASH; // 幀 27：發動 IDash
+    script[29] = INPUT_BITS.SWAP; // 幀 29：取消 IDash（第 1 個點已用 2 次消失，此幀無點不會誤取消）
 
     const runOnce = () => {
       let s = deepFreeze(structuredClone(initial));
@@ -1022,6 +1022,6 @@ describe('純函式不可變性與確定性重播驗證（T-11 綜合互動腳�
     expect(a.hashes).toEqual(b.hashes);
     expect(a.lines).toEqual(b.lines);
     expect(a.lines).toContain('F2 PlaceMarker -> Swap (swap_cancel_place_marker)');
-    expect(a.lines).toContain('F19 MeleeAttack -> Swap (swap_cancel_melee)');
+    expect(a.lines).toContain(`F${expectedMeleeCancelFrame} MeleeAttack -> Swap (swap_cancel_melee)`);
   });
 });

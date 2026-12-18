@@ -235,9 +235,11 @@ export interface PlayerState {
   readonly swap: PlayerSwapState;
 }
 
-/** 頂層模擬狀態（RNG 內部狀態、上一幀輸入遮罩、單格輸入緩衝、戰鬥狀態與場上紀錄點皆置於模擬狀態內）。 */
+/** 頂層模擬狀態（RNG 內部狀態、上一幀輸入遮罩、單格輸入緩衝、頓幀計數、戰鬥狀態與場上紀錄點皆置於模擬狀態內）。 */
 export interface SimState {
   readonly frame: number;
+  /** 剩餘 Hitstop 頓幀計數（0 代表正常活動幀；> 0 時凍結物理與計時，僅照常寫入輸入緩衝）。 */
+  readonly hitstopFrames: number;
   readonly rng: RngState;
   readonly prevInputMask: InputMask;
   readonly inputBuffer: InputBufferState;
@@ -349,6 +351,7 @@ export function createInitialSimState(
 
   const state: SimState = {
     frame: 0,
+    hitstopFrames: 0,
     rng: createRngState(seed),
     prevInputMask: INPUT_MASK_NONE,
     inputBuffer: createEmptyInputBuffer(),
@@ -395,6 +398,7 @@ export function resetWhiteboxState(
   const resetPlayer = buildInitialPlayerState(config, spawnX, spawnY, world);
   const nextState: SimState = {
     frame: nextFrame,
+    hitstopFrames: 0,
     rng: createRngState(state.rng.seed),
     prevInputMask,
     inputBuffer: createEmptyInputBuffer(),
@@ -430,6 +434,9 @@ export function assertSimStateIntegers(state: SimState): void {
 
   if (state.frame < 0) {
     throw new Error(`state.frame 不可為負數，實際值：${state.frame}`);
+  }
+  if (state.hitstopFrames < 0) {
+    throw new Error(`state.hitstopFrames 不可為負數，實際值：${state.hitstopFrames}`);
   }
   if (typeof state.inCombat !== 'boolean') {
     throw new Error(`state.inCombat 必須為布林值，實際型別：${typeof state.inCombat}`);

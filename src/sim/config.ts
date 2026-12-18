@@ -135,6 +135,13 @@ export interface TunablesConfig {
     readonly deathResetFrames: number;
     readonly h1BatchRounds: number;
   };
+  /** 打擊頓幀與回饋設定（T-11B，全正整數）。 */
+  readonly feedback: {
+    readonly hitstopMeleeFrames: number;
+    readonly hitstopFinisherFrames: number;
+    readonly hitstopHurtFrames: number;
+    readonly cameraZoomPercent: number;
+  };
   /** 白盒房間幾何（T-07）：房間邊界、地面、2 座不同高度平台與左右實心牆（定點整數，y 軸向下為正）。 */
   readonly room: {
     readonly bounds: RectConfig;
@@ -268,6 +275,41 @@ export function validateTunablesConfig(config: TunablesConfig): void {
   }
   if (config.player.hp <= 0) {
     throw new Error('玩家血量初值必須為正整數');
+  }
+  if (config.feedback === undefined || config.feedback === null) {
+    throw new Error('config.feedback 區塊不可缺少');
+  }
+  const hitstopMelee = assertSafeInteger(
+    config.feedback.hitstopMeleeFrames,
+    'config.feedback.hitstopMeleeFrames',
+  );
+  const hitstopFinisher = assertSafeInteger(
+    config.feedback.hitstopFinisherFrames,
+    'config.feedback.hitstopFinisherFrames',
+  );
+  const hitstopHurt = assertSafeInteger(
+    config.feedback.hitstopHurtFrames,
+    'config.feedback.hitstopHurtFrames',
+  );
+  const cameraZoomPercent = assertSafeInteger(
+    config.feedback.cameraZoomPercent,
+    'config.feedback.cameraZoomPercent',
+  );
+  if (hitstopMelee <= 0) {
+    throw new Error(`config.feedback.hitstopMeleeFrames 必須為正整數，實際值：${hitstopMelee}`);
+  }
+  if (hitstopFinisher <= 0) {
+    throw new Error(
+      `config.feedback.hitstopFinisherFrames 必須為正整數，實際值：${hitstopFinisher}`,
+    );
+  }
+  if (hitstopHurt <= 0) {
+    throw new Error(`config.feedback.hitstopHurtFrames 必須為正整數，實際值：${hitstopHurt}`);
+  }
+  if (cameraZoomPercent <= 0) {
+    throw new Error(
+      `config.feedback.cameraZoomPercent 必須為正整數，實際值：${cameraZoomPercent}`,
+    );
   }
 }
 

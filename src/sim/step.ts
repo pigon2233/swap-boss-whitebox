@@ -131,6 +131,7 @@ export interface StepOptions {
 }
 
 interface WorkingStepState {
+  hitstopFrames: number;
   inCombat: boolean;
   nextAttackInstanceId: number;
   nextMarkerId: number;
@@ -273,6 +274,7 @@ export function step(
   }
 
   const working: WorkingStepState = {
+    hitstopFrames: state.hitstopFrames,
     inCombat: state.inCombat,
     nextAttackInstanceId: state.nextAttackInstanceId,
     nextMarkerId: state.nextMarkerId,
@@ -314,6 +316,31 @@ export function step(
     working,
     hooks?.onInputBuffer,
   );
+
+  // Hitstop 頓幀凍結（T-11B）：
+  // 當 state.hitstopFrames > 0 時，本幀已照常取樣輸入並將新按鍵鎖存寫入 6F 緩衝（不消耗、不扣減 TTL，絕不吃鍵）；
+  // 凍結物理位移、狀態機、狀態計時、冷卻倒數、無敵計數、換位／放點計時，僅將 hitstopFrames 減 1 並推進 frame + 1。
+  if (state.hitstopFrames > 0) {
+    const frozenNextState: SimState = {
+      frame: assertSafeInteger(currentFrame + 1, 'state.frame'),
+      hitstopFrames: assertSafeInteger(state.hitstopFrames - 1, 'state.hitstopFrames'),
+      rng: { ...working.rng },
+      prevInputMask: input.held,
+      inputBuffer: { ...working.inputBuffer },
+      inCombat: working.inCombat,
+      nextAttackInstanceId: working.nextAttackInstanceId,
+      nextMarkerId: working.nextMarkerId,
+      markers: cloneMarkers(working.markers),
+      spawn: { x: state.spawn.x, y: state.spawn.y },
+      player: clonePlayerForStep(working.player),
+    };
+    assertSimStateIntegers(frozenNextState);
+    return {
+      state: frozenNextState,
+      events: working.events,
+      attackHits: [],
+    };
+  }
 
   // 階段 3：狀態機（提供 world 時執行完整玩家狀態機；無 world 時亦支援 HurtStun 到期退出）
   const wasOnGround = working.player.onGround;
@@ -419,7 +446,13 @@ export function step(
     );
     working.player = meleeHitResult.player;
     for (let i = 0; i < meleeHitResult.hits.length; i++) {
-      working.attackHits.push(meleeHitResult.hits[i]);
+      const hit = meleeHitResult.hits[i];
+      working.attackHits.push(hit);
+      const meleeHitstop =
+        hit.comboStep >= config.melee.comboLength
+          ? config.feedback.hitstopFinisherFrames
+          : config.feedback.hitstopMeleeFrames;
+      working.hitstopFrames = Math.max(working.hitstopFrames, meleeHitstop);
     }
   }
 
@@ -435,6 +468,12 @@ export function step(
         effectiveHazards,
       );
       working.player = swapDmgResult.player;
+      if (swapDmgResult.hit && swapDmgResult.damageTaken > 0) {
+        working.hitstopFrames = Math.max(
+          working.hitstopFrames,
+          config.feedback.hitstopHurtFrames,
+        );
+      }
     }
   } else if (damageSources !== undefined && damageSources.length > 0) {
     const prevStateBeforeDamage = working.player.state;
@@ -448,6 +487,12 @@ export function step(
     appendEvents(working.events, dmgResult.events);
     if (dmgResult.hit) {
       hurtAppliedThisFrame = true;
+      if (dmgResult.damageTaken > 0) {
+        working.hitstopFrames = Math.max(
+          working.hitstopFrames,
+          config.feedback.hitstopHurtFrames,
+        );
+      }
       // 受擊進入 HurtStun／Dead 時清除進行中的平 A 子狀態與作用中判定框
       working.player = {
         ...working.player,
@@ -572,6 +617,7 @@ export function step(
 
   const nextState: SimState = {
     frame: assertSafeInteger(currentFrame + 1, 'state.frame'),
+    hitstopFrames: assertSafeInteger(working.hitstopFrames, 'state.hitstopFrames'),
     rng: { ...working.rng },
     prevInputMask: input.held,
     inputBuffer: { ...working.inputBuffer },
