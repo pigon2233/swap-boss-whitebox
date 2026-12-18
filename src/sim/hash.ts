@@ -1,6 +1,8 @@
 // src/sim/hash.ts｜唯一狀態雜湊與設定檔雜湊模組（GDD 第 10.9 節）。
 // 狀態雜湊依固定欄位順序直接以整數序列化，不採用字串化物件的方式。
 
+import { BOSS_PHASE_IDS } from './boss/boss';
+import { BOSS_MOVE_IDS, BOSS_MOVE_NONE_ID } from './boss/moves';
 import { BUFFERED_ACTION_IDS } from './buffer';
 import { canonicalizeConfig } from './config';
 import { assertSafeInteger } from './fixed';
@@ -263,6 +265,43 @@ export function hashSimState(state: SimState): string {
   writer.writeBool(p.swap.pendingHit);
   writer.writeBool(p.swap.pendingHitFatal);
   writer.writeInt(p.swap.pendingKnockbackDir, 'state.player.swap.pendingKnockbackDir');
+
+  // 9. 木樁 Boss 狀態（T-12：依固定欄位順序序列化全部整數／代碼／布林與陣列欄位）
+  const b = state.boss;
+  const bossPhaseId = BOSS_PHASE_IDS[b.phase];
+  if (bossPhaseId === undefined) {
+    throw new Error(`未知的 Boss 階段：${String(b.phase)}`);
+  }
+  const currentMoveId =
+    b.currentMove === null ? BOSS_MOVE_NONE_ID : BOSS_MOVE_IDS[b.currentMove];
+  if (currentMoveId === undefined) {
+    throw new Error(`未知的 Boss 目前招式：${String(b.currentMove)}`);
+  }
+  const lastMoveId =
+    b.lastScheduledMove === null ? BOSS_MOVE_NONE_ID : BOSS_MOVE_IDS[b.lastScheduledMove];
+  if (lastMoveId === undefined) {
+    throw new Error(`未知的 Boss 上次排程招式：${String(b.lastScheduledMove)}`);
+  }
+  writer.writeInt(b.x, 'state.boss.x');
+  writer.writeInt(b.y, 'state.boss.y');
+  writer.writeInt(b.width, 'state.boss.width');
+  writer.writeInt(b.height, 'state.boss.height');
+  writer.writeInt(b.facing, 'state.boss.facing');
+  writer.writeInt(b.hp, 'state.boss.hp');
+  writer.writeInt(b.maxHp, 'state.boss.maxHp');
+  writer.writeInt(bossPhaseId, 'state.boss.phase');
+  writer.writeInt(b.phaseFrame, 'state.boss.phaseFrame');
+  writer.writeInt(currentMoveId, 'state.boss.currentMove');
+  writer.writeInt(lastMoveId, 'state.boss.lastScheduledMove');
+  writer.writeInt(b.segmentIndex, 'state.boss.segmentIndex');
+  writer.writeInt(b.attackInstanceId, 'state.boss.attackInstanceId');
+  writer.writeInt(b.targetX, 'state.boss.targetX');
+  writer.writeInt(b.targetY, 'state.boss.targetY');
+  writer.writeBool(b.markerWipeApplied);
+  writer.writeInt(b.hitByAttackInstanceIds.length, 'state.boss.hitByAttackInstanceIds.length');
+  for (let i = 0; i < b.hitByAttackInstanceIds.length; i++) {
+    writer.writeInt(b.hitByAttackInstanceIds[i], `state.boss.hitByAttackInstanceIds[${i}]`);
+  }
 
   return writer.digestHex();
 }

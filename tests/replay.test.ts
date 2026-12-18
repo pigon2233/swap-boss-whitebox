@@ -33,6 +33,9 @@ import { createAttackHitbox, type AttackHitbox } from '../src/sim/hitbox';
 import { createMarkerPoint, type MarkerPoint } from '../src/sim/marker';
 import {
   createInitialSimState,
+  type BossMoveId,
+  type BossPhase,
+  type BossState,
   type PlayerDashState,
   type PlayerMeleeState,
   type PlayerState,
@@ -355,6 +358,27 @@ const EXPECTED_SIM_STATE_KEYS: ExactKeyMap<SimState> = {
   markers: true,
   spawn: true,
   player: true,
+  boss: true,
+};
+
+const EXPECTED_BOSS_STATE_KEYS: ExactKeyMap<BossState> = {
+  x: true,
+  y: true,
+  width: true,
+  height: true,
+  facing: true,
+  hp: true,
+  maxHp: true,
+  phase: true,
+  phaseFrame: true,
+  currentMove: true,
+  lastScheduledMove: true,
+  segmentIndex: true,
+  attackInstanceId: true,
+  targetX: true,
+  targetY: true,
+  markerWipeApplied: true,
+  hitByAttackInstanceIds: true,
 };
 
 const EXPECTED_RNG_STATE_KEYS: ExactKeyMap<RngState> = {
@@ -572,6 +596,26 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
           pendingHitFatal: false,
           pendingKnockbackDir: -1,
         },
+      },
+      boss: {
+        ...initial.boss,
+        x: pxToFixed(880),
+        y: pxToFixed(454),
+        width: pxToFixed(64),
+        height: pxToFixed(96),
+        facing: -1,
+        hp: 32,
+        maxHp: 40,
+        phase: 'active',
+        phaseFrame: 5,
+        currentMove: 'triple_dash',
+        lastScheduledMove: 'floor_sweep',
+        segmentIndex: 2,
+        attackInstanceId: 12,
+        targetX: pxToFixed(320),
+        targetY: pxToFixed(550),
+        markerWipeApplied: false,
+        hitByAttackInstanceIds: [1, 2],
       },
     };
   }
@@ -884,6 +928,41 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
         swap: { ...b.player.swap, pendingKnockbackDir: 1 },
       },
     }),
+    'boss.x': (b) => ({ ...b, boss: { ...b.boss, x: b.boss.x + 1 } }),
+    'boss.y': (b) => ({ ...b, boss: { ...b.boss, y: b.boss.y + 1 } }),
+    'boss.width': (b) => ({ ...b, boss: { ...b.boss, width: b.boss.width + 1 } }),
+    'boss.height': (b) => ({ ...b, boss: { ...b.boss, height: b.boss.height + 1 } }),
+    'boss.facing': (b) => ({
+      ...b,
+      boss: { ...b.boss, facing: b.boss.facing === 1 ? -1 : 1 },
+    }),
+    'boss.hp': (b) => ({ ...b, boss: { ...b.boss, hp: b.boss.hp - 1 } }),
+    'boss.maxHp': (b) => ({ ...b, boss: { ...b.boss, maxHp: b.boss.maxHp + 1 } }),
+    'boss.phase': (b) => ({ ...b, boss: { ...b.boss, phase: 'recovery' } }),
+    'boss.phaseFrame': (b) => ({ ...b, boss: { ...b.boss, phaseFrame: b.boss.phaseFrame + 1 } }),
+    'boss.currentMove': (b) => ({ ...b, boss: { ...b.boss, currentMove: 'landing_trap' } }),
+    'boss.lastScheduledMove': (b) => ({
+      ...b,
+      boss: { ...b.boss, lastScheduledMove: 'marker_wipe_wave' },
+    }),
+    'boss.segmentIndex': (b) => ({
+      ...b,
+      boss: { ...b.boss, segmentIndex: b.boss.segmentIndex + 1 },
+    }),
+    'boss.attackInstanceId': (b) => ({
+      ...b,
+      boss: { ...b.boss, attackInstanceId: b.boss.attackInstanceId + 1 },
+    }),
+    'boss.targetX': (b) => ({ ...b, boss: { ...b.boss, targetX: b.boss.targetX + 1 } }),
+    'boss.targetY': (b) => ({ ...b, boss: { ...b.boss, targetY: b.boss.targetY + 1 } }),
+    'boss.markerWipeApplied': (b) => ({
+      ...b,
+      boss: { ...b.boss, markerWipeApplied: !b.boss.markerWipeApplied },
+    }),
+    'boss.hitByAttackInstanceIds': (b) => ({
+      ...b,
+      boss: { ...b.boss, hitByAttackInstanceIds: [1, 3] },
+    }),
   };
 
   it('編譯期鍵集合與執行期 SimState 所有葉節點／陣列欄位完全一致（新增未納入雜湊欄位時必失敗）', () => {
@@ -918,6 +997,9 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
     );
     expect(Object.keys(richBase.markers[0]).sort()).toEqual(
       Object.keys(EXPECTED_MARKER_POINT_KEYS).sort(),
+    );
+    expect(Object.keys(initialState.boss).sort()).toEqual(
+      Object.keys(EXPECTED_BOSS_STATE_KEYS).sort(),
     );
 
     // 執行期遞迴列舉真實 SimState（初始狀態與完整狀態），雙向斷言零遺漏、零幽靈鍵
@@ -1057,5 +1139,45 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
       }),
     );
     expect(new Set(hashes).size).toBe(markerCases.length);
+  });
+
+  it('Boss 狀態枚舉欄位（phase／currentMove／lastScheduledMove）與 hitByAttackInstanceIds 陣列皆產生不同雜湊', () => {
+    const base = createRichBaseState();
+    const phases: readonly BossPhase[] = [
+      'opening',
+      'telegraph',
+      'active',
+      'segment_gap',
+      'recovery',
+      'dead',
+    ];
+    const phaseHashes = phases.map((phase) =>
+      hashSimState({ ...base, boss: { ...base.boss, phase } }),
+    );
+    expect(new Set(phaseHashes).size).toBe(phases.length);
+
+    const moves: readonly (BossMoveId | null)[] = [
+      null,
+      'floor_sweep',
+      'triple_dash',
+      'marker_wipe_wave',
+      'landing_trap',
+      'ultimate_recovery',
+    ];
+    const currentMoveHashes = moves.map((currentMove) =>
+      hashSimState({ ...base, boss: { ...base.boss, currentMove } }),
+    );
+    expect(new Set(currentMoveHashes).size).toBe(moves.length);
+
+    const lastMoveHashes = moves.map((lastScheduledMove) =>
+      hashSimState({ ...base, boss: { ...base.boss, lastScheduledMove } }),
+    );
+    expect(new Set(lastMoveHashes).size).toBe(moves.length);
+
+    const hitIdCases: readonly (readonly number[])[] = [[], [1], [2], [1, 2], [2, 1], [1, 2, 3]];
+    const hitIdHashes = hitIdCases.map((hitByAttackInstanceIds) =>
+      hashSimState({ ...base, boss: { ...base.boss, hitByAttackInstanceIds } }),
+    );
+    expect(new Set(hitIdHashes).size).toBe(hitIdCases.length);
   });
 });

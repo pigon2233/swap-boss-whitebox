@@ -80,6 +80,7 @@
   "boss": {
     "hitbox": { "width": 16384, "height": 24576 },
     "hp": 40,
+    "spawnX": 245760,
     "openingWaitFrames": 60,
     "scheduleWeights": [3, 3, 2, 2],
     "moves": {
@@ -92,6 +93,7 @@
       },
       "tripleCharge": {
         "telegraphFrames": 36,
+        "hitCount": 3,
         "activeFramesPerHit": 12,
         "gapFramesBetweenHits": 8,
         "recoveryFrames": 24,

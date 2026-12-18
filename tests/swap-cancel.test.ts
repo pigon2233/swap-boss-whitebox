@@ -46,7 +46,8 @@ function createCancelTestRoom(extraSolids: readonly SolidRect[] = []): {
     createAabb(0, floorTopY, roomW, pxToFixed(100)),
   );
   const world = createWorld(bounds, [floor, ...extraSolids], []);
-  const spawnX = pxToFixed(1000);
+  // 出生於 x = 400px 避開右側木樁 Boss（960..1024px），確保揮空平 A 取消測試不誤砍 Boss 觸發頓幀
+  const spawnX = pxToFixed(400);
   const spawnY = floorTopY - goldenConfig.player.hitbox.height;
   return { world, floorTopY, spawnX, spawnY };
 }

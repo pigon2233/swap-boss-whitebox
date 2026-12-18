@@ -3,7 +3,7 @@
 
 import { aabbOverlaps } from './collision';
 import type { TunablesConfig } from './config';
-import { assertSafeInteger, maxInt, mulInt } from './fixed';
+import { assertSafeInteger, clampInt, maxInt, mulInt } from './fixed';
 import { transitionPlayerState, type SimEvent } from './log';
 import type { Facing, PlayerState } from './state';
 import { aabbCenterX, createAabb, type Aabb } from './world';
@@ -101,6 +101,53 @@ export function hasAttackInstanceHitPlayer(
     }
   }
   return false;
+}
+
+/**
+ * 純整數 BigInt 平方距離判定：點 (px, py) 是否位於以 (cx, cy) 為圓心、半徑 radius 內（含圓周，零浮點數與 Math.sqrt）。
+ */
+export function isPointWithinCircleInt(
+  px: number,
+  py: number,
+  cx: number,
+  cy: number,
+  radius: number,
+): boolean {
+  const safePx = assertSafeInteger(px, 'circlePoint.x');
+  const safePy = assertSafeInteger(py, 'circlePoint.y');
+  const safeCx = assertSafeInteger(cx, 'circle.centerX');
+  const safeCy = assertSafeInteger(cy, 'circle.centerY');
+  const safeR = assertSafeInteger(radius, 'circle.radius');
+  if (safeR < 0) {
+    throw new Error(`圓形判定半徑不可為負數，實際值：${safeR}`);
+  }
+  const dx = BigInt(safePx) - BigInt(safeCx);
+  const dy = BigInt(safePy) - BigInt(safeCy);
+  const r = BigInt(safeR);
+  return dx * dx + dy * dy <= r * r;
+}
+
+/**
+ * 純整數 BigInt 平方距離判定：圓 (cx, cy, radius) 是否與指定 AABB 重疊（含邊界，零浮點數與 Math.sqrt）。
+ */
+export function doesCircleOverlapAabbInt(
+  cx: number,
+  cy: number,
+  radius: number,
+  box: Aabb,
+): boolean {
+  const safeBox = createAabb(box.x, box.y, box.width, box.height);
+  const closestX = clampInt(
+    assertSafeInteger(cx, 'circle.centerX'),
+    safeBox.x,
+    assertSafeInteger(safeBox.x + safeBox.width, 'box.right'),
+  );
+  const closestY = clampInt(
+    assertSafeInteger(cy, 'circle.centerY'),
+    safeBox.y,
+    assertSafeInteger(safeBox.y + safeBox.height, 'box.bottom'),
+  );
+  return isPointWithinCircleInt(closestX, closestY, cx, cy, radius);
 }
 
 /**

@@ -9,6 +9,17 @@
 // 純函式保證：絕不修改傳入的 state、config、world 或 damageSources；events 為附加輸出，不屬於模擬狀態、不納入狀態雜湊。
 
 import {
+  applyBossMarkerWipeIfDue,
+  applyPlayerMeleeHitsToBoss,
+  buildBossDamageSourcesForPlayer,
+  cloneBossState,
+  createBossAttackTarget,
+  stepBossMoveAndCollide,
+  stepBossStateMachine,
+  tickBossTimers,
+  type BossState,
+} from './boss/boss';
+import {
   createEmptyInputBuffer,
   tickInputBuffer,
   writeInputBuffer,
@@ -90,6 +101,7 @@ export interface StepStageContext {
   readonly inputBuffer: InputBufferState;
   readonly markers: readonly MarkerPoint[];
   readonly player: PlayerState;
+  readonly boss: BossState;
   readonly events: readonly SimEvent[];
 }
 
@@ -99,6 +111,7 @@ export interface StepStagePatch {
   readonly inputBuffer?: InputBufferState;
   readonly markers?: readonly MarkerPoint[];
   readonly player?: PlayerState;
+  readonly boss?: BossState;
   readonly events?: readonly SimEvent[];
 }
 
@@ -139,6 +152,7 @@ interface WorkingStepState {
   rng: RngState;
   inputBuffer: InputBufferState;
   player: PlayerState;
+  boss: BossState;
   events: SimEvent[];
   attackHits: AttackHitResult[];
 }
@@ -190,6 +204,7 @@ function applyStageHook(
     inputBuffer: { ...working.inputBuffer },
     markers: cloneMarkers(working.markers),
     player: clonePlayerForStep(working.player),
+    boss: cloneBossState(working.boss),
     events: [...working.events],
   };
   const patch = hook(ctx);
@@ -207,6 +222,9 @@ function applyStageHook(
   }
   if (patch.player !== undefined) {
     working.player = clonePlayerForStep(patch.player);
+  }
+  if (patch.boss !== undefined) {
+    working.boss = cloneBossState(patch.boss);
   }
   if (patch.events !== undefined && patch.events.length > 0) {
     appendEvents(working.events, patch.events);
@@ -288,6 +306,7 @@ export function step(
     rng: { ...state.rng },
     inputBuffer: { ...state.inputBuffer },
     player: clonePlayerForStep(state.player),
+    boss: cloneBossState(state.boss),
     events: [],
     attackHits: [],
   };
@@ -341,6 +360,7 @@ export function step(
       markers: cloneMarkers(working.markers),
       spawn: { x: state.spawn.x, y: state.spawn.y },
       player: clonePlayerForStep(working.player),
+      boss: cloneBossState(working.boss),
     };
     assertSimStateIntegers(frozenNextState);
     return {
@@ -373,6 +393,19 @@ export function step(
     working.nextMarkerId = smResult.nextMarkerId;
     moveFlags = smResult.flags;
     appendEvents(working.events, smResult.events);
+
+    // 推進木樁 Boss 狀態機與排程（GDD 第 10.7 節）
+    const bossSmResult = stepBossStateMachine(
+      working.boss,
+      working.player,
+      working.markers,
+      working.rng,
+      working.nextAttackInstanceId,
+      config,
+    );
+    working.boss = bossSmResult.boss;
+    working.rng = bossSmResult.rng;
+    working.nextAttackInstanceId = bossSmResult.nextAttackInstanceId;
   } else if (
     working.player.state === 'HurtStun' &&
     working.player.stateFrame >=
@@ -429,6 +462,9 @@ export function step(
       working.player = moveResult.player;
       appendEvents(working.events, moveResult.events);
     }
+
+    // 推進木樁 Boss 移動與撞牆停止（僅 triple_dash active 階段水平衝刺）
+    working.boss = stepBossMoveAndCollide(working.boss, world, config);
   }
   applyStageHook(
     'move_and_collide',
@@ -440,27 +476,67 @@ export function step(
     hooks?.onMoveAndCollide,
   );
 
-  // 階段 5：Hitbox／Hurtbox 結算（先結算玩家平 A 命中目標，再結算一般化玩家受擊入口，GDD 第 2.1、9.3、10.2、10.4 節）
-  if (
-    attackTargets !== undefined &&
-    attackTargets.length > 0 &&
-    working.player.activeHitboxes.length > 0
-  ) {
+  // 階段 5：Hitbox／Hurtbox 結算（先結算玩家平 A 命中目標與 Boss，再結算抹點震波清點與 Boss／一般化玩家受擊入口）
+  const effectiveAttackTargets: AttackTarget[] = [];
+  if (attackTargets !== undefined) {
+    for (let i = 0; i < attackTargets.length; i++) {
+      effectiveAttackTargets.push(attackTargets[i]);
+    }
+  }
+  if (world !== undefined) {
+    const bossTarget = createBossAttackTarget(working.boss);
+    if (bossTarget !== null) {
+      effectiveAttackTargets.push(bossTarget);
+    }
+  }
+
+  if (effectiveAttackTargets.length > 0 && working.player.activeHitboxes.length > 0) {
     const meleeHitResult = resolvePlayerMeleeHits(
       working.player,
-      attackTargets,
+      effectiveAttackTargets,
       currentFrame,
       config,
     );
     working.player = meleeHitResult.player;
+    if (world !== undefined && meleeHitResult.hits.length > 0) {
+      working.boss = applyPlayerMeleeHitsToBoss(working.boss, meleeHitResult.hits);
+    }
     for (let i = 0; i < meleeHitResult.hits.length; i++) {
       const hit = meleeHitResult.hits[i];
       working.attackHits.push(hit);
-      const meleeHitstop =
-        hit.comboStep >= config.melee.comboLength
-          ? config.feedback.hitstopFinisherFrames
-          : config.feedback.hitstopMeleeFrames;
-      working.hitstopFrames = Math.max(working.hitstopFrames, meleeHitstop);
+      if (hit.damage > 0) {
+        const meleeHitstop =
+          hit.comboStep >= config.melee.comboLength
+            ? config.feedback.hitstopFinisherFrames
+            : config.feedback.hitstopMeleeFrames;
+        working.hitstopFrames = Math.max(working.hitstopFrames, meleeHitstop);
+      }
+    }
+  }
+
+  // 5b. 抹點震波判定第 1 幀清除半徑內所有紀錄點（倖存點維持原 slot 不改號）
+  if (world !== undefined) {
+    const wipeResult = applyBossMarkerWipeIfDue(working.boss, working.markers, config);
+    working.boss = wipeResult.boss;
+    working.markers = cloneMarkers(wipeResult.markers);
+  }
+
+  // 5c. 合併外部注入傷害來源與本幀 Boss 作用中攻擊判定框
+  const effectiveDamageSources: DamageSource[] = [];
+  if (damageSources !== undefined) {
+    for (let i = 0; i < damageSources.length; i++) {
+      effectiveDamageSources.push(damageSources[i]);
+    }
+  }
+  if (world !== undefined) {
+    const bossSources = buildBossDamageSourcesForPlayer(
+      working.boss,
+      working.player,
+      world,
+      config,
+    );
+    for (let i = 0; i < bossSources.length; i++) {
+      effectiveDamageSources.push(bossSources[i]);
     }
   }
 
@@ -469,10 +545,10 @@ export function step(
   if (working.player.state === 'Swap') {
     // 傳送中受擊與 Hazard 落點判定（GDD 第 2.2、10.4、10.5 節）：
     // 立即扣血並記錄待處理受擊，但不中斷換位，硬直／擊退／65F 無敵／Dead 延後至第 5 幀套用。
-    if ((damageSources !== undefined && damageSources.length > 0) || effectiveHazards.length > 0) {
+    if (effectiveDamageSources.length > 0 || effectiveHazards.length > 0) {
       const swapDmgResult = resolveSwapTeleportDamage(
         working.player,
-        damageSources ?? [],
+        effectiveDamageSources,
         effectiveHazards,
       );
       working.player = swapDmgResult.player;
@@ -483,11 +559,11 @@ export function step(
         );
       }
     }
-  } else if (damageSources !== undefined && damageSources.length > 0) {
+  } else if (effectiveDamageSources.length > 0) {
     const prevStateBeforeDamage = working.player.state;
     const dmgResult = resolvePlayerDamage(
       working.player,
-      damageSources,
+      effectiveDamageSources,
       currentFrame,
       config,
     );
@@ -582,6 +658,11 @@ export function step(
     };
   }
 
+  // 6c-2. 木樁 Boss 階段計時器幀末遞增（dead 時不遞增）
+  if (world !== undefined) {
+    working.boss = tickBossTimers(working.boss);
+  }
+
   applyStageHook('timers', currentFrame, input, config, world, working, hooks?.onTimers);
 
   // 6d. 白盒死亡自動重置：進入 Dead 滿 config.whitebox.deathResetFrames（初值 60F）後自動重置（GDD 第 10.8 節）
@@ -636,6 +717,7 @@ export function step(
     markers: cloneMarkers(working.markers),
     spawn: { x: state.spawn.x, y: state.spawn.y },
     player: clonePlayerForStep(working.player),
+    boss: cloneBossState(working.boss),
   };
 
   // 每幀整數斷言（GDD 第 10.9 節）

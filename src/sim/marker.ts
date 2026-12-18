@@ -446,6 +446,62 @@ export function removeMarkerById(
   return next;
 }
 
+/** 圓形半徑抹點清除結果（純函式）。 */
+export interface WipeMarkersInRadiusResult {
+  /** 倖存紀錄點清單（嚴格維持原有順序與固定 slot 編號，絕不改號）。 */
+  readonly markers: readonly MarkerPoint[];
+  /** 被抹點震波清除的紀錄點清單。 */
+  readonly removed: readonly MarkerPoint[];
+}
+
+/**
+ * 抹點震波半徑清除（純整數 BigInt 平方距離比較，零浮點數與 Math.sqrt，對應 GDD v0.12 第 10.5、10.7 節）：
+ * - 凡滿足 (marker.x - centerX)^2 + (marker.y - centerY)^2 <= radius^2 的紀錄點一律移除；
+ * - 倖存點嚴格維持原本的 slot（#1 或 #2）、id、usesLeft 與 placedFrame，絕不重新編號！
+ * 純函式，不修改傳入陣列。
+ */
+export function removeMarkersInRadius(
+  markers: readonly MarkerPoint[],
+  centerX: number,
+  centerY: number,
+  radius: number,
+): WipeMarkersInRadiusResult {
+  const safeCx = assertSafeInteger(centerX, 'wipe.centerX');
+  const safeCy = assertSafeInteger(centerY, 'wipe.centerY');
+  const safeR = assertSafeInteger(radius, 'wipe.radius');
+  if (safeR < 0) {
+    throw new Error(`抹點半徑不可為負數，實際值：${safeR}`);
+  }
+  const rSq = BigInt(safeR) * BigInt(safeR);
+
+  const survived: MarkerPoint[] = [];
+  const removed: MarkerPoint[] = [];
+  for (let i = 0; i < markers.length; i++) {
+    const m = markers[i];
+    const dx = BigInt(assertSafeInteger(m.x, `markers[${i}].x`)) - BigInt(safeCx);
+    const dy = BigInt(assertSafeInteger(m.y, `markers[${i}].y`)) - BigInt(safeCy);
+    const distSq = dx * dx + dy * dy;
+    const copy: MarkerPoint = {
+      id: m.id,
+      slot: m.slot,
+      x: m.x,
+      y: m.y,
+      usesLeft: m.usesLeft,
+      placedFrame: m.placedFrame,
+    };
+    if (distSq <= rSq) {
+      removed.push(copy);
+    } else {
+      survived.push(copy);
+    }
+  }
+
+  return {
+    markers: survived,
+    removed,
+  };
+}
+
 /**
  * 嘗試在玩家腳下放置紀錄點（純函式，對應 GDD 第 2.1、3、6 #05、8、10.6 節）：
  * - 不滿足地面／冷卻／Hazard 條件時回傳 null，不改狀態、不進冷卻。

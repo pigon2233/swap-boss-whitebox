@@ -207,7 +207,12 @@ describe('衝刺階段、速度模型、位移 180px／160px 與結束速度截�
 describe('同鍵雙模選擇條件、冷卻起算時機與僅戰鬥中倒數（GDD 第 2.1、3、8、10.3 節）', () => {
   it('戰鬥中無敵衝刺冷卻 150F 從結束當幀起算：第 150 幀仍發動 NormalDash，第 151 幀（結束幀 + 150）再度發動 IDash', () => {
     const { world, spawnX, spawnY } = createDashTestWorld();
-    let state = createInitialSimState(goldenConfig, 201, { x: spawnX, y: spawnY }, world);
+    const initial = createInitialSimState(goldenConfig, 201, { x: spawnX, y: spawnY }, world);
+    // 單測 150F 衝刺冷卻計時，隔離木樁 Boss 以免受擊頓幀偏移冷卻幀數
+    let state: SimState = {
+      ...initial,
+      boss: { ...initial.boss, hp: 0, phase: 'dead' },
+    };
     expect(state.inCombat).toBe(true);
     expect(isIDashReady(state.player, state.inCombat)).toBe(true);
 

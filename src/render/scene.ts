@@ -4,6 +4,15 @@
 // 渲染層只讀取 SimState 與 WorldData，絕不回寫任何欄位，亦嚴禁使用 Math.random。
 
 import defaultTunables from '../../config/tunables.json';
+import {
+  computeFloorSweepBox,
+  computeLandingTrapBox,
+  computeTripleDashBox,
+  getBossBox,
+  getBossFootCenter,
+  type BossPhase,
+} from '../sim/boss/boss';
+import { getBossMoveSpec, type BossMoveId } from '../sim/boss/moves';
 import type { TunablesConfig } from '../sim/config';
 import { isIDashReady } from '../sim/dash';
 import { divFloor, maxInt } from '../sim/fixed';
@@ -126,6 +135,89 @@ export const HUD_VISUAL_COLORS = {
 /** T-11F 簡明操作圖例。 */
 export const HUD_LEGEND_TEXT = 'U 放點｜I/1 傳#1｜O/2 傳#2';
 
+/** 預設設定檔唯讀參照（未傳入 config 時供渲染層讀取 Boss 幾何與預設鏡頭倍率）。 */
+const DEFAULT_RENDER_CONFIG = defaultTunables as unknown as TunablesConfig;
+
+/** T-12 木樁 Boss 本體、血條、預兆與判定框高對比白盒色票（避開紀錄點 #1 亮青與 #2 亮紫羅蘭）。 */
+export const BOSS_VISUAL_COLORS = {
+  /** 開戰待機本體色與外框。 */
+  openingFill: '#64748b',
+  openingOutline: '#cbd5e1',
+  /** 前搖蓄力本體色與外框（高對比琥珀橘）。 */
+  telegraphFill: '#d97706',
+  telegraphOutline: '#fde68a',
+  /** 判定中本體色與外框（高對比警示紅）。 */
+  activeFill: '#b91c1c',
+  activeOutline: '#fecaca',
+  /** 連三段突進段間本體色與外框。 */
+  segmentGapFill: '#c2410c',
+  segmentGapOutline: '#fed7aa',
+  /** 後搖／大招收招硬直本體色與外框（辨識輸出窗口）。 */
+  recoveryFill: '#4338ca',
+  recoveryOutline: '#c7d2fe',
+  /** 已擊倒本體色與外框。 */
+  deadFill: '#334155',
+  deadOutline: '#64748b',
+  /** Boss 朝向指示塊色。 */
+  facingFill: '#0f172a',
+  /** 前搖預兆警示填充與虛線邊框（琥珀／橘紅）。 */
+  telegraphAreaFill: 'rgba(245, 158, 11, 0.20)',
+  telegraphAreaStroke: '#fb923c',
+  telegraphAccentStroke: '#fbbf24',
+  /** 連三段突進前搖紅光閃爍疊色與方向箭頭色。 */
+  dashFlashStroke: '#ef4444',
+  dashFlashFill: 'rgba(239, 68, 68, 0.28)',
+  dashArrowStroke: '#fb923c',
+  /** 判定期間實心紅色判定框填充與亮紅外框。 */
+  activeHitboxFill: 'rgba(239, 68, 68, 0.52)',
+  activeHitboxStroke: '#ef4444',
+  /** 落點陷阱十字準心色。 */
+  trapCrosshairStroke: '#fde047',
+  /** Boss 血條 HUD 色票。 */
+  hudPanelFill: 'rgba(15, 23, 42, 0.86)',
+  hudPanelBorder: '#475569',
+  hpBarBg: '#1e293b',
+  hpBarFill: '#ef4444',
+  hpBarDeadFill: '#475569',
+  hudTitleText: '#f8fafc',
+  hudPhaseText: '#fbbf24',
+  hudRecoveryText: '#a5b4fc',
+  hudDeadText: '#94a3b8',
+} as const;
+
+/** 木樁 Boss 五招繁體中文標籤。 */
+export const BOSS_MOVE_LABELS: Readonly<Record<BossMoveId, string>> = {
+  floor_sweep: '全場地板掃擊',
+  triple_dash: '連三段突進',
+  marker_wipe_wave: '抹點震波',
+  landing_trap: '落點陷阱',
+  ultimate_recovery: '大招收招硬直',
+};
+
+/** 木樁 Boss 各階段繁體中文標籤。 */
+export const BOSS_PHASE_LABELS: Readonly<Record<BossPhase, string>> = {
+  opening: '開戰待機',
+  telegraph: '前搖',
+  active: '判定',
+  segment_gap: '段間',
+  recovery: '後搖',
+  dead: '已擊倒',
+};
+
+/** Boss 頂部血條 HUD 幾何結構常數（畫布螢幕像素，置中於上方不遮擋左上角雙槽 HUD）。 */
+const BOSS_HUD_WIDTH = 360;
+const BOSS_HUD_HEIGHT = 54;
+const BOSS_HUD_TOP_Y = 12;
+const BOSS_HUD_PADDING = 10;
+const BOSS_HUD_BAR_HEIGHT = 12;
+const BOSS_HUD_TITLE_FONT = 'bold 13px monospace';
+const BOSS_HUD_STATUS_FONT = 'bold 12px monospace';
+const BOSS_OVERHEAD_BAR_HEIGHT = 6;
+const BOSS_OVERHEAD_BAR_OFFSET_Y = 10;
+const BOSS_OVERHEAD_FONT = 'bold 11px monospace';
+const BOSS_TELEGRAPH_DASH_PATTERN = [8, 6];
+const BOSS_DASH_FLASH_BLINKS = 3;
+const FULL_CIRCLE_RAD = Math.PI * 2;
 /** HUD 面板幾何結構常數（畫布螢幕像素）。 */
 const HUD_PANEL_X = 12;
 const HUD_PANEL_Y = 12;
@@ -786,8 +878,405 @@ function drawSwapOverlay(
   drawSwapFocusFrame(ctx, state, desc.originRect, desc.targetRect);
 }
 
+/** Boss 頂部血條與狀態 HUD 唯讀描述（純讀取 state.boss，絕不回寫）。 */
+export interface BossHudDescriptor {
+  readonly hp: number;
+  readonly maxHp: number;
+  readonly hpRatio: number;
+  readonly phase: BossPhase;
+  readonly currentMove: BossMoveId | null;
+  readonly hpText: string;
+  readonly statusText: string;
+}
+
+/** 依當前 SimState 推導 Boss 血條與招式／階段標籤描述（純函式，唯讀不回寫）。 */
+export function buildBossHudDescriptor(state: SimState): BossHudDescriptor {
+  const b = state.boss;
+  const hpRatio = b.maxHp > 0 ? Math.max(0, Math.min(1, b.hp / b.maxHp)) : 0;
+  const phaseLabel = BOSS_PHASE_LABELS[b.phase];
+
+  let statusText: string = phaseLabel;
+  if (b.phase === 'dead') {
+    statusText = BOSS_PHASE_LABELS.dead;
+  } else if (b.phase === 'opening' || b.currentMove === null) {
+    statusText = BOSS_PHASE_LABELS.opening;
+  } else {
+    const moveLabel = BOSS_MOVE_LABELS[b.currentMove];
+    const segSuffix =
+      b.currentMove === 'triple_dash' && b.segmentIndex > 0 ? ` #${b.segmentIndex}` : '';
+    statusText = `${moveLabel}${segSuffix} · ${phaseLabel}`;
+  }
+
+  return {
+    hp: b.hp,
+    maxHp: b.maxHp,
+    hpRatio,
+    phase: b.phase,
+    currentMove: b.currentMove,
+    hpText: `BOSS ${b.hp}/${b.maxHp}`,
+    statusText,
+  };
+}
+
+/** 依 Boss 當前階段推導本體色塊填色與外框色。 */
+function resolveBossBodyColors(phase: BossPhase): {
+  readonly fillStyle: string;
+  readonly strokeStyle: string;
+} {
+  if (phase === 'telegraph') {
+    return {
+      fillStyle: BOSS_VISUAL_COLORS.telegraphFill,
+      strokeStyle: BOSS_VISUAL_COLORS.telegraphOutline,
+    };
+  }
+  if (phase === 'active') {
+    return {
+      fillStyle: BOSS_VISUAL_COLORS.activeFill,
+      strokeStyle: BOSS_VISUAL_COLORS.activeOutline,
+    };
+  }
+  if (phase === 'segment_gap') {
+    return {
+      fillStyle: BOSS_VISUAL_COLORS.segmentGapFill,
+      strokeStyle: BOSS_VISUAL_COLORS.segmentGapOutline,
+    };
+  }
+  if (phase === 'recovery') {
+    return {
+      fillStyle: BOSS_VISUAL_COLORS.recoveryFill,
+      strokeStyle: BOSS_VISUAL_COLORS.recoveryOutline,
+    };
+  }
+  if (phase === 'dead') {
+    return {
+      fillStyle: BOSS_VISUAL_COLORS.deadFill,
+      strokeStyle: BOSS_VISUAL_COLORS.deadOutline,
+    };
+  }
+  return {
+    fillStyle: BOSS_VISUAL_COLORS.openingFill,
+    strokeStyle: BOSS_VISUAL_COLORS.openingOutline,
+  };
+}
+
+/** 安全設定虛線樣式（相容未實作 setLineDash 之精簡測試 mock）。 */
+function trySetLineDash(ctx: CanvasRenderingContext2D, segments: number[]): void {
+  if (typeof ctx.setLineDash === 'function') {
+    ctx.setLineDash(segments);
+  }
+}
+
+/** 檢查 Canvas 上下文是否具備圓弧繪製能力（相容精簡測試 mock）。 */
+function hasArcApi(ctx: CanvasRenderingContext2D): boolean {
+  return (
+    typeof ctx.beginPath === 'function' &&
+    typeof ctx.arc === 'function' &&
+    typeof ctx.stroke === 'function'
+  );
+}
+
+/** 繪製 Boss 場地範圍預兆與判定框底層（地板掃擊帶、抹點震波警戒圈、落點陷阱框與準心）。 */
+function drawBossGroundTelegraphAndHitbox(
+  ctx: CanvasRenderingContext2D,
+  state: SimState,
+  world: WorldData,
+  viewport: CameraViewport,
+  config: TunablesConfig,
+): void {
+  const b = state.boss;
+  if (b.phase === 'dead' || b.phase === 'opening' || b.currentMove === null) {
+    return;
+  }
+
+  const spec = getBossMoveSpec(b.currentMove, config);
+
+  // 1. 全場地板掃擊（floor_sweep）
+  if (b.currentMove === 'floor_sweep' && (b.phase === 'telegraph' || b.phase === 'active')) {
+    const sweepRect = projectAabbToScreenRect(computeFloorSweepBox(world, config), viewport);
+    if (b.phase === 'telegraph') {
+      ctx.fillStyle = BOSS_VISUAL_COLORS.telegraphAreaFill;
+      ctx.fillRect(sweepRect.x, sweepRect.y, sweepRect.width, sweepRect.height);
+
+      trySetLineDash(ctx, BOSS_TELEGRAPH_DASH_PATTERN);
+      ctx.lineWidth = OUTLINE_LINE_WIDTH;
+      ctx.strokeStyle = BOSS_VISUAL_COLORS.telegraphAreaStroke;
+      ctx.strokeRect(sweepRect.x, sweepRect.y, sweepRect.width, sweepRect.height);
+      trySetLineDash(ctx, []);
+
+      // 前搖充能進度底線（確定性比例，零隨機）
+      const progress =
+        spec.telegraphFrames > 0 ? Math.min(1, b.phaseFrame / spec.telegraphFrames) : 1;
+      const chargeWidth = Math.max(2, Math.round(sweepRect.width * progress));
+      ctx.fillStyle = BOSS_VISUAL_COLORS.telegraphAccentStroke;
+      ctx.fillRect(sweepRect.x, sweepRect.y + sweepRect.height - 4, chargeWidth, 4);
+    } else {
+      ctx.fillStyle = BOSS_VISUAL_COLORS.activeHitboxFill;
+      ctx.strokeStyle = BOSS_VISUAL_COLORS.activeHitboxStroke;
+      ctx.lineWidth = OUTLINE_LINE_WIDTH;
+      ctx.fillRect(sweepRect.x, sweepRect.y, sweepRect.width, sweepRect.height);
+      ctx.strokeRect(sweepRect.x, sweepRect.y, sweepRect.width, sweepRect.height);
+    }
+    return;
+  }
+
+  // 2. 抹點震波（marker_wipe_wave）：以 Boss 底部中心為圓心之警戒圈與衝擊波
+  if (b.currentMove === 'marker_wipe_wave' && (b.phase === 'telegraph' || b.phase === 'active')) {
+    const foot = getBossFootCenter(b);
+    const center = fixedPointToScreen(foot.x, foot.y, viewport);
+    const radiusPx = Math.max(4, Math.round((spec.radius / config.meta.fixedPointScale) * viewport.scaleX));
+
+    if (hasArcApi(ctx)) {
+      if (b.phase === 'telegraph') {
+        const progress =
+          spec.telegraphFrames > 0 ? Math.min(1, b.phaseFrame / spec.telegraphFrames) : 1;
+        const innerRadius = Math.max(2, Math.round(radiusPx * progress));
+
+        // 外圍半徑虛線警戒圈（精確顯示抹點與傷害邊界）
+        trySetLineDash(ctx, BOSS_TELEGRAPH_DASH_PATTERN);
+        ctx.lineWidth = OUTLINE_LINE_WIDTH;
+        ctx.strokeStyle = BOSS_VISUAL_COLORS.telegraphAreaStroke;
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, radiusPx, 0, FULL_CIRCLE_RAD);
+        ctx.stroke();
+        trySetLineDash(ctx, []);
+
+        // 內圈擴散波紋
+        ctx.lineWidth = OUTLINE_LINE_WIDTH;
+        ctx.strokeStyle = BOSS_VISUAL_COLORS.telegraphAccentStroke;
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, innerRadius, 0, FULL_CIRCLE_RAD);
+        ctx.stroke();
+      } else {
+        // 判定中實心紅色震波圓
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, radiusPx, 0, FULL_CIRCLE_RAD);
+        if (typeof ctx.fill === 'function') {
+          ctx.fillStyle = BOSS_VISUAL_COLORS.activeHitboxFill;
+          ctx.fill();
+        }
+        ctx.lineWidth = OUTLINE_LINE_WIDTH + 1;
+        ctx.strokeStyle = BOSS_VISUAL_COLORS.activeHitboxStroke;
+        ctx.stroke();
+      }
+    } else {
+      // 精簡 mock ctx 安全降級：以圓外切方框標示
+      const size = radiusPx * 2;
+      ctx.fillStyle =
+        b.phase === 'active'
+          ? BOSS_VISUAL_COLORS.activeHitboxFill
+          : BOSS_VISUAL_COLORS.telegraphAreaFill;
+      ctx.strokeStyle =
+        b.phase === 'active'
+          ? BOSS_VISUAL_COLORS.activeHitboxStroke
+          : BOSS_VISUAL_COLORS.telegraphAreaStroke;
+      ctx.fillRect(center.x - radiusPx, center.y - radiusPx, size, size);
+      ctx.strokeRect(center.x - radiusPx, center.y - radiusPx, size, size);
+    }
+    return;
+  }
+
+  // 3. 落點陷阱（landing_trap）：鎖定點 80×80px 虛線方框＋十字準心 / 實心紅判定框
+  if (b.currentMove === 'landing_trap' && (b.phase === 'telegraph' || b.phase === 'active')) {
+    const trapRect = projectAabbToScreenRect(computeLandingTrapBox(b, config), viewport);
+    const center = fixedPointToScreen(b.targetX, b.targetY, viewport);
+
+    if (b.phase === 'telegraph') {
+      ctx.fillStyle = BOSS_VISUAL_COLORS.telegraphAreaFill;
+      ctx.fillRect(trapRect.x, trapRect.y, trapRect.width, trapRect.height);
+
+      trySetLineDash(ctx, BOSS_TELEGRAPH_DASH_PATTERN);
+      ctx.lineWidth = OUTLINE_LINE_WIDTH;
+      ctx.strokeStyle = BOSS_VISUAL_COLORS.telegraphAreaStroke;
+      ctx.strokeRect(trapRect.x, trapRect.y, trapRect.width, trapRect.height);
+      trySetLineDash(ctx, []);
+
+      // 目標點十字準心（對應 GDD 第 5 節「在紀錄點上方標記十字」）
+      if (hasLinePathApi(ctx)) {
+        const crossArm = Math.max(8, Math.round(Math.min(trapRect.width, trapRect.height) * 0.35));
+        ctx.lineWidth = OUTLINE_LINE_WIDTH;
+        ctx.strokeStyle = BOSS_VISUAL_COLORS.trapCrosshairStroke;
+        ctx.beginPath();
+        ctx.moveTo(center.x - crossArm, center.y);
+        ctx.lineTo(center.x + crossArm, center.y);
+        ctx.moveTo(center.x, center.y - crossArm);
+        ctx.lineTo(center.x, center.y + crossArm);
+        ctx.stroke();
+      }
+    } else {
+      ctx.fillStyle = BOSS_VISUAL_COLORS.activeHitboxFill;
+      ctx.strokeStyle = BOSS_VISUAL_COLORS.activeHitboxStroke;
+      ctx.lineWidth = OUTLINE_LINE_WIDTH;
+      ctx.fillRect(trapRect.x, trapRect.y, trapRect.width, trapRect.height);
+      ctx.strokeRect(trapRect.x, trapRect.y, trapRect.width, trapRect.height);
+    }
+  }
+}
+
+/** 繪製木樁 Boss 本體、朝向指示、頭頂血條標籤與連三段突進預兆／判定框（唯讀讀取 state.boss）。 */
+function drawBossEntityAndDashOverlay(
+  ctx: CanvasRenderingContext2D,
+  state: SimState,
+  viewport: CameraViewport,
+  config: TunablesConfig,
+): void {
+  const b = state.boss;
+  const bossRect = projectAabbToScreenRect(getBossBox(b), viewport);
+  const bodyColors = resolveBossBodyColors(b.phase);
+
+  // 1. Boss 本體碰撞盒色塊
+  ctx.lineWidth = OUTLINE_LINE_WIDTH;
+  ctx.fillStyle = bodyColors.fillStyle;
+  ctx.strokeStyle = bodyColors.strokeStyle;
+  ctx.fillRect(bossRect.x, bossRect.y, bossRect.width, bossRect.height);
+  ctx.strokeRect(bossRect.x, bossRect.y, bossRect.width, bossRect.height);
+
+  // 2. Boss 朝向指示塊
+  const visorW = Math.max(5, Math.round(bossRect.width * 0.24));
+  const visorH = Math.max(6, Math.round(bossRect.height * 0.12));
+  const visorX = b.facing === 1 ? bossRect.x + bossRect.width - visorW - 4 : bossRect.x + 4;
+  const visorY = bossRect.y + Math.round(bossRect.height * 0.16);
+  ctx.fillStyle = BOSS_VISUAL_COLORS.facingFill;
+  ctx.fillRect(visorX, visorY, visorW, visorH);
+
+  // 3. 連三段突進（triple_dash）前搖紅光閃 3 下＋方向箭頭 / 判定中前方實心紅框
+  if (b.currentMove === 'triple_dash' && b.phase !== 'dead') {
+    const spec = getBossMoveSpec('triple_dash', config);
+    const dashBoxRect = projectAabbToScreenRect(computeTripleDashBox(b, config), viewport);
+
+    if (b.phase === 'telegraph' || b.phase === 'segment_gap') {
+      // 前搖期間紅光規律閃爍 3 下（確定性相位，零 Math.random；phaseFrame 幀末遞增為 1..telegraphFrames，減 1 對齊 0 起算避免末幀多閃 1F）
+      const blinkPeriod = Math.max(
+        2,
+        divFloor(Math.max(BOSS_DASH_FLASH_BLINKS * 2, spec.telegraphFrames), BOSS_DASH_FLASH_BLINKS),
+      );
+      const blinkTick = b.phaseFrame > 0 ? b.phaseFrame - 1 : 0;
+      const isFlashOn =
+        b.phase === 'telegraph' && blinkTick % blinkPeriod < divFloor(blinkPeriod, 2);
+
+      if (isFlashOn) {
+        ctx.fillStyle = BOSS_VISUAL_COLORS.dashFlashFill;
+        ctx.strokeStyle = BOSS_VISUAL_COLORS.dashFlashStroke;
+        ctx.lineWidth = OUTLINE_LINE_WIDTH + 1;
+        ctx.fillRect(bossRect.x - 3, bossRect.y - 3, bossRect.width + 6, bossRect.height + 6);
+        ctx.strokeRect(bossRect.x - 3, bossRect.y - 3, bossRect.width + 6, bossRect.height + 6);
+      }
+
+      // 前方突進警示虛線框
+      trySetLineDash(ctx, BOSS_TELEGRAPH_DASH_PATTERN);
+      ctx.lineWidth = OUTLINE_LINE_WIDTH;
+      ctx.strokeStyle = BOSS_VISUAL_COLORS.telegraphAreaStroke;
+      ctx.strokeRect(dashBoxRect.x, dashBoxRect.y, dashBoxRect.width, dashBoxRect.height);
+      trySetLineDash(ctx, []);
+
+      // 前進方向箭頭
+      if (hasLinePathApi(ctx)) {
+        const midY = bossRect.y + divFloor(bossRect.height, 2);
+        const startX = b.facing === 1 ? bossRect.x + bossRect.width + 4 : bossRect.x - 4;
+        const arrowLen = Math.max(24, Math.round(36 * viewport.scaleX));
+        const endX = startX + b.facing * arrowLen;
+        const headLen = Math.max(8, Math.round(10 * viewport.scaleX));
+
+        ctx.lineWidth = OUTLINE_LINE_WIDTH + 1;
+        ctx.strokeStyle = BOSS_VISUAL_COLORS.dashArrowStroke;
+        ctx.beginPath();
+        ctx.moveTo(startX, midY);
+        ctx.lineTo(endX, midY);
+        ctx.moveTo(endX, midY);
+        ctx.lineTo(endX - b.facing * headLen, midY - headLen);
+        ctx.moveTo(endX, midY);
+        ctx.lineTo(endX - b.facing * headLen, midY + headLen);
+        ctx.stroke();
+      }
+    } else if (b.phase === 'active') {
+      ctx.fillStyle = BOSS_VISUAL_COLORS.activeHitboxFill;
+      ctx.strokeStyle = BOSS_VISUAL_COLORS.activeHitboxStroke;
+      ctx.lineWidth = OUTLINE_LINE_WIDTH;
+      ctx.fillRect(dashBoxRect.x, dashBoxRect.y, dashBoxRect.width, dashBoxRect.height);
+      ctx.strokeRect(dashBoxRect.x, dashBoxRect.y, dashBoxRect.width, dashBoxRect.height);
+    }
+  }
+
+  // 4. Boss 頭頂精簡血條與階段文字（世界空間跟隨 Boss）
+  const barY = bossRect.y - BOSS_OVERHEAD_BAR_OFFSET_Y;
+  const hpRatio = b.maxHp > 0 ? Math.max(0, Math.min(1, b.hp / b.maxHp)) : 0;
+  ctx.fillStyle = BOSS_VISUAL_COLORS.hpBarBg;
+  ctx.fillRect(bossRect.x, barY, bossRect.width, BOSS_OVERHEAD_BAR_HEIGHT);
+  ctx.fillStyle =
+    b.phase === 'dead' ? BOSS_VISUAL_COLORS.hpBarDeadFill : BOSS_VISUAL_COLORS.hpBarFill;
+  ctx.fillRect(
+    bossRect.x,
+    barY,
+    Math.round(bossRect.width * hpRatio),
+    BOSS_OVERHEAD_BAR_HEIGHT,
+  );
+
+  const hud = buildBossHudDescriptor(state);
+  ctx.font = BOSS_OVERHEAD_FONT;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'bottom';
+  ctx.fillStyle =
+    b.phase === 'dead'
+      ? BOSS_VISUAL_COLORS.hudDeadText
+      : b.phase === 'recovery'
+        ? BOSS_VISUAL_COLORS.hudRecoveryText
+        : BOSS_VISUAL_COLORS.hudPhaseText;
+  ctx.fillText(hud.statusText, bossRect.x + divFloor(bossRect.width, 2), barY - 3);
+}
+
+/** 繪製螢幕空間頂部 Boss 血條與當前招式／階段 HUD（嚴格唯讀不回寫狀態）。 */
+function drawBossHud(
+  ctx: CanvasRenderingContext2D,
+  state: SimState,
+  canvasWidth: number,
+): void {
+  const hud = buildBossHudDescriptor(state);
+  const panelWidth = Math.min(BOSS_HUD_WIDTH, Math.max(200, canvasWidth - 24));
+  const panelX = Math.max(
+    HUD_PANEL_X + HUD_PANEL_WIDTH + 12,
+    divFloor(canvasWidth - panelWidth, 2),
+  );
+  const panelY = BOSS_HUD_TOP_Y;
+
+  // 底板
+  ctx.lineWidth = 1;
+  ctx.fillStyle = BOSS_VISUAL_COLORS.hudPanelFill;
+  ctx.strokeStyle = BOSS_VISUAL_COLORS.hudPanelBorder;
+  ctx.fillRect(panelX, panelY, panelWidth, BOSS_HUD_HEIGHT);
+  ctx.strokeRect(panelX, panelY, panelWidth, BOSS_HUD_HEIGHT);
+
+  // 左側標題（BOSS HP/40）與右側招式／階段標籤
+  ctx.font = BOSS_HUD_TITLE_FONT;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = BOSS_VISUAL_COLORS.hudTitleText;
+  ctx.fillText(hud.hpText, panelX + BOSS_HUD_PADDING, panelY + 8);
+
+  ctx.font = BOSS_HUD_STATUS_FONT;
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle =
+    hud.phase === 'dead'
+      ? BOSS_VISUAL_COLORS.hudDeadText
+      : hud.phase === 'recovery'
+        ? BOSS_VISUAL_COLORS.hudRecoveryText
+        : BOSS_VISUAL_COLORS.hudPhaseText;
+  ctx.fillText(hud.statusText, panelX + panelWidth - BOSS_HUD_PADDING, panelY + 9);
+
+  // 血條槽與當前血量填充
+  const barX = panelX + BOSS_HUD_PADDING;
+  const barY = panelY + BOSS_HUD_HEIGHT - BOSS_HUD_BAR_HEIGHT - 10;
+  const barWidth = panelWidth - BOSS_HUD_PADDING * 2;
+  ctx.fillStyle = BOSS_VISUAL_COLORS.hpBarBg;
+  ctx.fillRect(barX, barY, barWidth, BOSS_HUD_BAR_HEIGHT);
+  ctx.fillStyle =
+    hud.phase === 'dead' ? BOSS_VISUAL_COLORS.hpBarDeadFill : BOSS_VISUAL_COLORS.hpBarFill;
+  ctx.fillRect(barX, barY, Math.round(barWidth * hud.hpRatio), BOSS_HUD_BAR_HEIGHT);
+  ctx.strokeStyle = BOSS_VISUAL_COLORS.hudPanelBorder;
+  ctx.strokeRect(barX, barY, barWidth, BOSS_HUD_BAR_HEIGHT);
+}
+
 /**
- * 繪製戰鬥、紀錄點、換位空間折疊與三段平 A 漸進斬擊弧（純讀取 state 與 world，絕不回寫）。
+ * 繪製戰鬥、紀錄點、木樁 Boss、預兆與判定框、換位空間折疊與三段平 A 漸進斬擊弧（純讀取 state 與 world，絕不回寫）。
  */
 function drawCombatVisuals(
   ctx: CanvasRenderingContext2D,
@@ -797,7 +1286,11 @@ function drawCombatVisuals(
   canvasHeight: number,
   viewport: CameraViewport,
   feedback: VisualFeedbackState | null,
+  config: TunablesConfig,
 ): void {
+  // 0. Boss 場地範圍預兆／判定底層（地板掃擊帶、抹點震波警戒圈、落點陷阱）
+  drawBossGroundTelegraphAndHitbox(ctx, state, world, viewport, config);
+
   // 1. 換位空間折疊殘留視覺（8F 青色剝離殘影框 ＋ 10F 雙向折疊光束）
   if (feedback !== null) {
     drawSwapFoldPersistence(ctx, feedback, viewport);
@@ -805,6 +1298,9 @@ function drawCombatVisuals(
 
   // 2. 場上紀錄點與剩餘次數顯示
   drawMarkers(ctx, state, world, canvasWidth, canvasHeight, viewport);
+
+  // 2b. 木樁 Boss 本體、朝向、頭頂血條與連三段突進預兆／判定框
+  drawBossEntityAndDashOverlay(ctx, state, viewport, config);
 
   // 3. 4F 換位連線、幽靈提示與收縮對焦框（F1–2 原位／F3–4 目標鎖定）
   drawSwapOverlay(ctx, state, world, canvasWidth, canvasHeight, viewport);
@@ -908,6 +1404,7 @@ export function createSceneRenderer(
   const ctx = getCanvasContext(canvas);
   const canvasWidth = width ?? canvas.width;
   const canvasHeight = height ?? canvas.height;
+  const renderConfig = options?.config ?? DEFAULT_RENDER_CONFIG;
   const zoomPercent =
     options?.cameraZoomPercent ??
     options?.config?.feedback.cameraZoomPercent ??
@@ -950,8 +1447,18 @@ export function createSceneRenderer(
 
       drawDarkBackgroundAndGrid(ctx, world, canvasWidth, canvasHeight, viewport);
       drawHighContrastTerrain(ctx, world, canvasWidth, canvasHeight, viewport);
-      drawCombatVisuals(ctx, state, world, canvasWidth, canvasHeight, viewport, feedbackState);
+      drawCombatVisuals(
+        ctx,
+        state,
+        world,
+        canvasWidth,
+        canvasHeight,
+        viewport,
+        feedbackState,
+        renderConfig,
+      );
       drawMarkerHud(ctx, state);
+      drawBossHud(ctx, state, canvasWidth);
     },
 
     getVisualSnapshot(): RendererVisualSnapshot {
@@ -1000,10 +1507,12 @@ export function drawSceneFrame(
     viewport = createOverviewViewport(world, width, height);
   }
 
+  const renderConfig = options?.config ?? DEFAULT_RENDER_CONFIG;
   drawDarkBackgroundAndGrid(ctx, world, width, height, viewport);
   drawHighContrastTerrain(ctx, world, width, height, viewport);
-  drawCombatVisuals(ctx, state, world, width, height, viewport, null);
+  drawCombatVisuals(ctx, state, world, width, height, viewport, null, renderConfig);
   drawMarkerHud(ctx, state);
+  drawBossHud(ctx, state, width);
   return viewport;
 }
 

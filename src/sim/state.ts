@@ -1,6 +1,14 @@
 // src/sim/state.ts｜模擬狀態型別、白盒重置與每幀整數斷言入口（GDD 第 2.1、9.2、10.1、10.4、10.6、10.8、10.9 節）。
 
 import {
+  assertBossStateIntegers,
+  createInitialBossState,
+  type BossPhase,
+  type BossState,
+} from './boss/boss';
+import type { BossMoveId } from './boss/moves';
+export type { BossMoveId, BossPhase, BossState };
+import {
   assertInputBufferState,
   createEmptyInputBuffer,
   type InputBufferState,
@@ -258,6 +266,8 @@ export interface SimState {
   /** 白盒起始出生點座標（供自動重置與 reset 輸入還原玩家位置）。 */
   readonly spawn: SpawnPoint;
   readonly player: PlayerState;
+  /** 資料驅動的木樁 Boss 狀態（T-12，GDD 第 5、10.7 節）。 */
+  readonly boss: BossState;
 }
 
 export interface SpawnPoint {
@@ -366,6 +376,7 @@ export function createInitialSimState(
     markers: clearAllMarkers(),
     spawn: { x: spawnX, y: spawnY },
     player: buildInitialPlayerState(config, spawnX, spawnY, world),
+    boss: createInitialBossState(config, world),
   };
 
   assertSimStateIntegers(state);
@@ -414,6 +425,7 @@ export function resetWhiteboxState(
     markers: clearAllMarkers(),
     spawn: { x: spawnX, y: spawnY },
     player: resetPlayer,
+    boss: createInitialBossState(config, world),
   };
 
   assertSimStateIntegers(nextState);
@@ -599,4 +611,7 @@ export function assertSimStateIntegers(state: SimState): void {
       `player.swap.pendingKnockbackDir 必須為 -1、0 或 1，實際值：${String(p.swap.pendingKnockbackDir)}`,
     );
   }
+
+  // 驗證木樁 Boss 狀態
+  assertBossStateIntegers(state.boss);
 }

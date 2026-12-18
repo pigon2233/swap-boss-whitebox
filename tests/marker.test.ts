@@ -340,7 +340,12 @@ describe('場上上限 2 個與 FIFO 移除最舊點（不論剩餘次數，GDD 
 describe('放置冷卻 180F（戰鬥倒數）與脫戰立即重置／不進冷卻（GDD 第 3、8 節）', () => {
   it('戰鬥中放置進入 180F 冷卻：第 179 幀仍無法放點，第 180 幀精確就緒可再次放點', () => {
     const { world, spawnX, spawnY } = createMarkerTestWorld();
-    let state = createInitialSimState(goldenConfig, 301, { x: spawnX, y: spawnY }, world);
+    const initial = createInitialSimState(goldenConfig, 301, { x: spawnX, y: spawnY }, world);
+    // 單測 180F 放置冷卻計時，隔離木樁 Boss 以免受擊頓幀偏移冷卻幀數
+    let state: SimState = {
+      ...initial,
+      boss: { ...initial.boss, hp: 0, phase: 'dead' },
+    };
     expect(state.inCombat).toBe(true);
     expect(isPlaceMarkerReady(state.player, state.inCombat)).toBe(true);
 

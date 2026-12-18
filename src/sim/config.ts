@@ -89,6 +89,7 @@ export interface TunablesConfig {
   readonly boss: {
     readonly hitbox: Size2D;
     readonly hp: number;
+    readonly spawnX: number;
     readonly openingWaitFrames: number;
     readonly scheduleWeights: readonly number[];
     readonly moves: {
@@ -101,6 +102,7 @@ export interface TunablesConfig {
       };
       readonly tripleCharge: {
         readonly telegraphFrames: number;
+        readonly hitCount: number;
         readonly activeFramesPerHit: number;
         readonly gapFramesBetweenHits: number;
         readonly recoveryFrames: number;
@@ -310,6 +312,66 @@ export function validateTunablesConfig(config: TunablesConfig): void {
     throw new Error(
       `config.feedback.cameraZoomPercent 必須為正整數，實際值：${cameraZoomPercent}`,
     );
+  }
+
+  // 驗證 Boss 區塊全部整數與語意約束（T-12，GDD 第 10.7 節）
+  if (config.boss === undefined || config.boss === null) {
+    throw new Error('config.boss 區塊不可缺少');
+  }
+  if (config.boss.hitbox.width <= 0 || config.boss.hitbox.height <= 0) {
+    throw new Error('Boss 碰撞盒寬高必須為正整數');
+  }
+  if (config.boss.hp <= 0) {
+    throw new Error(`config.boss.hp 必須為正整數，實際值：${config.boss.hp}`);
+  }
+  assertSafeInteger(config.boss.spawnX, 'config.boss.spawnX');
+  if (config.boss.openingWaitFrames < 0) {
+    throw new Error(
+      `config.boss.openingWaitFrames 不可為負數，實際值：${config.boss.openingWaitFrames}`,
+    );
+  }
+  if (config.boss.scheduleWeights.length === 0) {
+    throw new Error('config.boss.scheduleWeights 不可為空');
+  }
+  let totalBossWeight = 0;
+  for (let i = 0; i < config.boss.scheduleWeights.length; i++) {
+    const w = assertSafeInteger(
+      config.boss.scheduleWeights[i],
+      `config.boss.scheduleWeights[${i}]`,
+    );
+    if (w < 0) {
+      throw new Error(`config.boss.scheduleWeights[${i}] 不可為負數，實際值：${w}`);
+    }
+    totalBossWeight += w;
+  }
+  if (totalBossWeight <= 0) {
+    throw new Error('config.boss.scheduleWeights 總權重必須大於 0');
+  }
+  if (config.boss.moves.tripleCharge.hitCount <= 0) {
+    throw new Error(
+      `config.boss.moves.tripleCharge.hitCount 必須為正整數，實際值：${config.boss.moves.tripleCharge.hitCount}`,
+    );
+  }
+  if (config.boss.moves.floorSweep.hitboxHeight <= 0) {
+    throw new Error('config.boss.moves.floorSweep.hitboxHeight 必須為正整數');
+  }
+  if (
+    config.boss.moves.tripleCharge.hitbox.width <= 0 ||
+    config.boss.moves.tripleCharge.hitbox.height <= 0
+  ) {
+    throw new Error('config.boss.moves.tripleCharge.hitbox 寬高必須為正整數');
+  }
+  if (config.boss.moves.tripleCharge.dashSpeed < 0) {
+    throw new Error('config.boss.moves.tripleCharge.dashSpeed 不可為負數');
+  }
+  if (config.boss.moves.markerEraser.radius < 0) {
+    throw new Error('config.boss.moves.markerEraser.radius 不可為負數');
+  }
+  if (
+    config.boss.moves.trapDrop.hitbox.width <= 0 ||
+    config.boss.moves.trapDrop.hitbox.height <= 0
+  ) {
+    throw new Error('config.boss.moves.trapDrop.hitbox 寬高必須為正整數');
   }
 }
 
