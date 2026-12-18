@@ -1,5 +1,6 @@
 // src/sim/world.ts｜白盒世界資料型別：AABB 實心地形、Hazard 區、房間邊界（座標單位皆為定點整數，y 軸向下為正）。
 
+import type { TunablesConfig } from './config';
 import { assertSafeInteger, divFloor } from './fixed';
 
 /** 軸對齊包圍盒（AABB），所有欄位均為定點整數（1px = 256 單位）。 */
@@ -120,4 +121,38 @@ export function aabbCenterX(box: Aabb): number {
 /** 取得 AABB 中心 y 座標（floor 整數除法）。 */
 export function aabbCenterY(box: Aabb): number {
   return assertSafeInteger(box.y + divFloor(box.height, 2), 'aabbCenterY');
+}
+
+/** 由 config.room 建立白盒房間幾何（純函式；座標與尺寸皆為定點整數）。 */
+export function createRoomFromConfig(config: TunablesConfig): WorldData {
+  const room = config.room;
+  const bounds = createRoomBounds(room.bounds.x, room.bounds.y, room.bounds.width, room.bounds.height);
+
+  const solids: SolidRect[] = [
+    createSolidRect('floor', 'floor', createAabb(room.floor.x, room.floor.y, room.floor.width, room.floor.height)),
+  ];
+
+  for (let i = 0; i < room.platforms.length; i++) {
+    const platform = room.platforms[i];
+    solids.push(
+      createSolidRect(
+        `platform-${i}`,
+        'platform',
+        createAabb(platform.x, platform.y, platform.width, platform.height),
+      ),
+    );
+  }
+
+  for (let i = 0; i < room.walls.length; i++) {
+    const wall = room.walls[i];
+    solids.push(
+      createSolidRect(
+        `wall-${i}`,
+        'wall',
+        createAabb(wall.x, wall.y, wall.width, wall.height),
+      ),
+    );
+  }
+
+  return createWorld(bounds, solids, []);
 }

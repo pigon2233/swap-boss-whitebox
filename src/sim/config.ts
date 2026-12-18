@@ -135,6 +135,21 @@ export interface TunablesConfig {
     readonly deathResetFrames: number;
     readonly h1BatchRounds: number;
   };
+  /** 白盒房間幾何（T-07）：房間邊界、地面、2 座不同高度平台與左右實心牆（定點整數，y 軸向下為正）。 */
+  readonly room: {
+    readonly bounds: RectConfig;
+    readonly floor: RectConfig;
+    readonly platforms: readonly RectConfig[];
+    readonly walls: readonly RectConfig[];
+  };
+}
+
+/** 靜態地形矩形（定點整數座標，1px = 256 單位；y 軸向下為正）。 */
+export interface RectConfig {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
 }
 
 /** 將字串內所有換行符（CRLF / CR）正規化為 LF（\n）。 */

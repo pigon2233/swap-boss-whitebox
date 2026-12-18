@@ -125,5 +125,17 @@
     "chainHitWindowFrames": 180,
     "deathResetFrames": 60,
     "h1BatchRounds": 10
+  },
+  "room": {
+    "bounds": { "x": 0, "y": 0, "width": 307200, "height": 153600 },
+    "floor": { "x": 0, "y": 140800, "width": 307200, "height": 12800 },
+    "platforms": [
+      { "x": 40960, "y": 115200, "width": 46080, "height": 5120 },
+      { "x": 107520, "y": 87040, "width": 40960, "height": 5120 }
+    ],
+    "walls": [
+      { "x": 0, "y": 0, "width": 2560, "height": 153600 },
+      { "x": 304640, "y": 0, "width": 2560, "height": 153600 }
+    ]
   }
 }
