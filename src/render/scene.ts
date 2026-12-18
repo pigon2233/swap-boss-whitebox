@@ -12,9 +12,7 @@ import {
   computeViewportScale,
   fixedToPx,
   getCanvasContext,
-  renderScene,
   WHITEBOX_COLORS,
-  type RenderInput,
 } from './canvas';
 
 /** 視口縮放百分比基準常數（與 canvas.ts 一致）。 */
@@ -190,6 +188,66 @@ function computeRoomPixelScale(
   const roomWidthPx = maxInt(1, fixedToPx(roomWidthFixed));
   const roomHeightPx = maxInt(1, fixedToPx(roomHeightFixed));
   return computeViewportScale(roomWidthPx, roomHeightPx, canvasWidth, canvasHeight);
+}
+
+/** 單一地形實心矩形於畫布上的唯讀渲染描述。 */
+export interface TerrainRenderDescriptor {
+  readonly id: string;
+  readonly kind: WorldData['solids'][number]['kind'];
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * 依 WorldData 推導全部地形（地板、平台、牆）的畫布像素矩形（純函式，唯讀不回寫）。
+ * 與玩家、紀錄點、判定框使用相同的 computeRoomPixelScale ＋ scaleAabbToCanvasRect 基準，確保完全對齊。
+ */
+export function buildTerrainRenderDescriptors(
+  world: WorldData,
+  canvasWidth: number,
+  canvasHeight: number,
+): readonly TerrainRenderDescriptor[] {
+  const room = world.bounds;
+  const { scaleX, scaleY } = computeRoomPixelScale(
+    room.width,
+    room.height,
+    canvasWidth,
+    canvasHeight,
+  );
+
+  const descriptors: TerrainRenderDescriptor[] = [];
+  for (let i = 0; i < world.solids.length; i++) {
+    const solid = world.solids[i];
+    const rect = scaleAabbToCanvasRect(solid.box, scaleX, scaleY);
+    descriptors.push({ id: solid.id, kind: solid.kind, ...rect });
+  }
+  return descriptors;
+}
+
+/**
+ * 清除背景並繪製全部白盒地形（白底、灰色地形色塊＋黑框；唯讀讀取 world，絕不回寫）。
+ * 取代 canvas.ts 的 renderScene：後者以定點房間尺寸計算縮放導致比例歸零（地形寬高變 0）。
+ */
+function drawBackgroundAndTerrain(
+  ctx: CanvasRenderingContext2D,
+  world: WorldData,
+  canvasWidth: number,
+  canvasHeight: number,
+): void {
+  ctx.fillStyle = WHITEBOX_COLORS.background;
+  ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+
+  const terrain = buildTerrainRenderDescriptors(world, canvasWidth, canvasHeight);
+  ctx.lineWidth = OUTLINE_LINE_WIDTH;
+  for (let i = 0; i < terrain.length; i++) {
+    const t = terrain[i];
+    ctx.fillStyle = WHITEBOX_COLORS.terrainFill;
+    ctx.strokeStyle = WHITEBOX_COLORS.terrainOutline;
+    ctx.fillRect(t.x, t.y, t.width, t.height);
+    ctx.strokeRect(t.x, t.y, t.width, t.height);
+  }
 }
 
 /**
@@ -536,8 +594,7 @@ export function createSceneRenderer(
     height: canvasHeight,
 
     draw(state: SimState, world: WorldData): void {
-      const input: RenderInput = { state, world };
-      renderScene(ctx, input, canvasWidth, canvasHeight);
+      drawBackgroundAndTerrain(ctx, world, canvasWidth, canvasHeight);
       drawCombatVisuals(ctx, state, world, canvasWidth, canvasHeight);
     },
   };
@@ -553,6 +610,6 @@ export function drawSceneFrame(
   width: number,
   height: number,
 ): void {
-  renderScene(ctx, { state, world }, width, height);
+  drawBackgroundAndTerrain(ctx, world, width, height);
   drawCombatVisuals(ctx, state, world, width, height);
 }
