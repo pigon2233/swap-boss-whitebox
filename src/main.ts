@@ -19,6 +19,7 @@ import {
   createDebugOverlay,
   isEditableEventTarget,
   mountRecorderPanel,
+  mountTelemetryPanel,
   type DebugOverlayHandle,
 } from './debug/overlay';
 import {
@@ -29,6 +30,10 @@ import {
   type ReplayPlaybackStatus,
   type ReplayPlaybackStepResult,
 } from './debug/recorder';
+import {
+  createTelemetryCollector,
+  type TelemetryCollector,
+} from './debug/telemetry';
 import {
   applyTunableChange,
   createTunerState,
@@ -52,7 +57,7 @@ import type { InputMask } from './sim/input';
 import { extractStateTransitions, type StateTransitionLogEntry } from './sim/log';
 import { clonePlainData, type ReplayRecord, type ReplayTunableEvent } from './sim/replay';
 import { createInitialSimState, type SimState, type SpawnPoint } from './sim/state';
-import { step } from './sim/step';
+import { step, type StepResult } from './sim/step';
 import { createRoomFromConfig, type WorldData } from './sim/world';
 
 /** 預設可重現種子（供重播紀錄使用）。 */
@@ -78,17 +83,22 @@ export interface StartGameOptions {
   readonly onTunableChange?: (event: ReplayTunableEvent) => void;
 }
 
-/** 執行期除錯掛載控制柄（供 T-14 錄播與後續 T-15 遙測擴充）。 */
+/** 執行期除錯掛載控制柄（整合 T-13 疊層、T-14 錄播與 T-15 遙測）。 */
 export interface WhiteboxRuntimeHandle {
   readonly overlay: DebugOverlayHandle;
   readonly recorder: InputRecorder;
   readonly replayController: ReplayPlaybackController;
+  readonly telemetry: TelemetryCollector;
   setOnTunableChange(callback: ((event: ReplayTunableEvent) => void) | null): void;
 }
 
-/** advanceOneFrame 額外掛勾選項（供 T-14 錄製器逐固定步寫入輸入與雜湊）。 */
+/** advanceOneFrame 額外掛勾選項（供 T-14 錄製器與 T-15 遙測逐固定步接收輸出）。 */
 export interface AdvanceOneFrameOptions {
-  readonly onStepExecuted?: (inputMask: InputMask, stateAfterStep: SimState) => void;
+  readonly onStepExecuted?: (
+    inputMask: InputMask,
+    stateAfterStep: SimState,
+    stepResult: StepResult,
+  ) => void;
 }
 
 /** 取得畫布元素；找不到元素時拋出明確錯誤。 */
@@ -175,7 +185,7 @@ export function advanceOneFrame(
     currentLatch = consumed.latch;
 
     if (onStepExecuted !== undefined) {
-      onStepExecuted(consumed.mask, current);
+      onStepExecuted(consumed.mask, current, result);
     }
 
     const stepTransitions = extractStateTransitions(result.events);
@@ -267,6 +277,9 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
 
   const recorder = new InputRecorder();
   const replayController = new ReplayPlaybackController();
+  const telemetry = createTelemetryCollector(tunerState.currentConfig, {
+    seed: DEFAULT_SEED,
+  });
 
   const appendRecentTransitions = (incoming: readonly StateTransitionLogEntry[]): void => {
     if (incoming.length === 0) {
@@ -422,6 +435,17 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
     DEFAULT_SEED,
   );
 
+  // T-15：在除錯疊層預留的 telemetrySlot 掛載 H1–H3 遙測與匯出面板
+  const telemetryPanel = mountTelemetryPanel(overlay.telemetrySlot, {
+    onSetEnabled: (enabled) => {
+      telemetry.setEnabled(enabled);
+    },
+    onClearHistory: () => {
+      telemetry.clearHistory();
+    },
+    getSnapshot: () => telemetry.getSnapshot(),
+  });
+
   // 鍵盤事件：
   // 1. 可編輯表單元素聚焦時絕不攔截任何按鍵（避免編輯調參數字或貼上重播 JSON 誤觸遊戲／除錯鍵）。
   // 2. 先交給除錯快捷鍵（F1/`、F2、F3、F4），未攔截再檢查是否處於重播鎖定。
@@ -488,9 +512,12 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
           world,
           latch,
           {
-            onStepExecuted: (mask, nextState) => {
+            onStepExecuted: (mask, nextState, stepResult) => {
               if (recorder.getStatus().recording) {
                 recorder.recordFrame(mask, nextState);
+              }
+              if (telemetry.isEnabled()) {
+                telemetry.consumeStep(stepResult, tunerState.currentConfig);
               }
             },
           },
@@ -518,6 +545,7 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
     overlay.update(state, frameControl, tunerState, recentTransitions, extraBadgeText);
     if (overlay.isOpen()) {
       recorderPanel.update(recorderStatus, replayStatus, recorder.getLastRecord());
+      telemetryPanel.update(telemetry.getSnapshot());
     }
 
     requestAnimationFrame(tick);
@@ -529,6 +557,7 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
     overlay,
     recorder,
     replayController,
+    telemetry,
     setOnTunableChange(callback: ((event: ReplayTunableEvent) => void) | null): void {
       onTunableChangeCallback = callback;
     },

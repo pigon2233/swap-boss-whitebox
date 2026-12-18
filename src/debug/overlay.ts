@@ -27,6 +27,13 @@ import {
   type ReplayPlaybackStatus,
 } from './recorder';
 import {
+  downloadTelemetryCsv,
+  downloadTelemetryJson,
+  TELEMETRY_BOSS_MOVES,
+  type TelemetryRoundReport,
+  type TelemetrySnapshot,
+} from './telemetry';
+import {
   copyTunablesJsonToClipboard,
   downloadTunablesJson,
   getTunableValueByPath,
@@ -169,6 +176,102 @@ export interface RecorderPanelHandle {
     lastRecord: ReplayRecord | null,
   ): void;
   destroy(): void;
+}
+
+/** T-15 H1–H3 遙測面板回呼介面（由 src/main.ts 注入）。 */
+export interface TelemetryPanelCallbacks {
+  readonly onSetEnabled: (enabled: boolean) => void;
+  readonly onClearHistory: () => void;
+  readonly getSnapshot: () => TelemetrySnapshot;
+}
+
+/** T-15 H1–H3 遙測面板控制柄。 */
+export interface TelemetryPanelHandle {
+  update(snapshot: TelemetrySnapshot): void;
+  destroy(): void;
+}
+
+/** T-15 遙測面板純文字摘要（供 DOM 面板與單元測試共用，唯讀快照推導）。 */
+export interface TelemetryPanelDisplaySummary {
+  readonly statusLabel: string;
+  readonly roundText: string;
+  readonly swapsText: string;
+  readonly swapSourcesText: string;
+  readonly dashesText: string;
+  readonly hitsChainText: string;
+  readonly h2Text: string;
+  readonly h3Text: string;
+  readonly hpDamageText: string;
+  readonly perMoveLines: readonly string[];
+  readonly overallText: string;
+}
+
+function formatRoundOutcomeLabel(outcome: TelemetryRoundReport['outcome']): string {
+  if (outcome === 'victory') {
+    return '勝';
+  }
+  if (outcome === 'defeat') {
+    return '敗';
+  }
+  if (outcome === 'aborted') {
+    return '重置';
+  }
+  return '進行中';
+}
+
+/** 將 TelemetrySnapshot 格式化為除錯面板易讀文字（純函式，零副作用）。 */
+export function formatTelemetryPanelSummary(
+  snapshot: TelemetrySnapshot,
+): TelemetryPanelDisplaySummary {
+  const cur = snapshot.currentRound;
+  const all = snapshot.overallSummary;
+  const done = snapshot.completedSummary;
+
+  const statusLabel = snapshot.enabled ? '● 收集中' : '已停用';
+  const roundText = `第 ${cur.roundIndex} 輪（${formatRoundOutcomeLabel(cur.outcome)}・${cur.framesObserved}F）｜已封存 ${done.roundCount} 輪（勝 ${done.victories} / 敗 ${done.defeats} / 重置 ${done.aborted}）`;
+  const swapsText = `總 ${cur.totalSwaps}（完成 ${cur.completedSwaps}・取消 ${cur.cancelledSwaps}）｜#1: ${cur.swapsBySlot[1]}・#2: ${cur.swapsBySlot[2]}`;
+  const swapSourcesText = `地移 ${cur.swapsBySource['Idle/Run']}｜空 ${cur.swapsBySource.Air}｜平A ${cur.swapsBySource.MeleeAttack}｜iD ${cur.swapsBySource.IDash}｜nD ${cur.swapsBySource.NormalDash}｜放點 ${cur.swapsBySource.PlaceMarker}｜硬直 ${cur.swapsBySource.HurtStunBuffered}`;
+  const dashesText = `無敵衝刺 ${cur.iDashCount}｜一般衝刺 ${cur.normalDashCount}`;
+  const hitsChainText = `吃招 ${cur.totalHitsTaken} 次（扣血 ${cur.damageTakenTotal}）｜連鎖吃招 ${cur.chainHitCount} 次（≤${cur.chainHitWindowFrames}F）`;
+  const h2Text = `${cur.h2SwapDodgePercent.toFixed(1)}%（換位 ${cur.dodgesByMethod.swap} / 總迴避 ${cur.dodgesTotal}｜iD ${cur.dodgesByMethod.iDash}・nD ${cur.dodgesByMethod.normalDash}・走位 ${cur.dodgesByMethod.positioning}）`;
+  const h3Text =
+    cur.h3SwapLatency.count === 0
+      ? '尚無完成換位樣本（0 筆）'
+      : `平均 ${cur.h3SwapLatency.avgFrames.toFixed(2)}F（最小 ${cur.h3SwapLatency.minFrames}F・最大 ${cur.h3SwapLatency.maxFrames}F・${cur.h3SwapLatency.count} 筆）`;
+  const hpDamageText = `玩家 HP ${cur.playerRemainingHp}/${cur.playerMaxHp}（承傷 ${cur.damageTakenTotal}）｜Boss HP ${cur.bossRemainingHp}/${cur.bossMaxHp}（輸出 ${cur.damageDealtTotal}）`;
+
+  const perMoveLines: string[] = [];
+  for (let i = 0; i < TELEMETRY_BOSS_MOVES.length; i++) {
+    const moveId = TELEMETRY_BOSS_MOVES[i];
+    const m = cur.perMove[moveId];
+    const label = BOSS_MOVE_LABELS[moveId];
+    perMoveLines.push(
+      `${label}：吃招 ${m.hitsTaken}（-${m.damageTaken}HP）｜迴避 ${m.dodgesTotal}（換${m.dodgesByMethod.swap}/無${m.dodgesByMethod.iDash}/般${m.dodgesByMethod.normalDash}/走${m.dodgesByMethod.positioning}）`,
+    );
+  }
+
+  const overallH3 =
+    all.h3SwapLatency.count === 0
+      ? '-'
+      : `${all.h3SwapLatency.avgFrames.toFixed(2)}F (${all.h3SwapLatency.minFrames}-${all.h3SwapLatency.maxFrames}F, n=${all.h3SwapLatency.count})`;
+  const overallText = [
+    `累計 ${all.roundCount} 輪（含本輪）｜換位 ${all.totalSwaps}（#1:${all.swapsBySlot[1]} #2:${all.swapsBySlot[2]}）｜iDash ${all.iDashCount} / nDash ${all.normalDashCount}`,
+    `累計吃招 ${all.totalHitsTaken}｜連鎖吃招 ${all.chainHitCount}｜H2 換位占比 ${all.h2SwapDodgePercent.toFixed(1)}% (${all.dodgesByMethod.swap}/${all.dodgesTotal})｜H3 ${overallH3}`,
+  ].join('\n');
+
+  return {
+    statusLabel,
+    roundText,
+    swapsText,
+    swapSourcesText,
+    dashesText,
+    hitsChainText,
+    h2Text,
+    h3Text,
+    hpDamageText,
+    perMoveLines,
+    overallText,
+  };
 }
 
 /** 逐幀雜湊比對 UI 顯示摘要（純函式推導，供 DOM 面板與單元測試共用）。 */
@@ -835,7 +938,7 @@ export function createDebugOverlay(
   // 2a. Header
   const header = createEl('div', 'dbg-header');
   const headerTop = createEl('div', 'dbg-header-top');
-  const titleEl = createEl('span', 'dbg-title', '白盒除錯疊層（T-13／T-14）');
+  const titleEl = createEl('span', 'dbg-title', '白盒除錯疊層（T-13／T-14／T-15）');
   const hashEl = createEl('span', 'dbg-hash', `hash: ${initialTuner.currentConfigHash}`);
   headerTop.appendChild(titleEl);
   headerTop.appendChild(hashEl);
@@ -1627,6 +1730,176 @@ export function mountRecorderPanel(
       hashBadgeEl.className = `dbg-hash-badge ${badgeClass}`;
       hashBox.className = `dbg-hash-box ${badgeClass}`;
       hashDetailEl.textContent = hashSummary.detailText;
+    },
+
+    destroy(): void {
+      slot.textContent = '';
+    },
+  };
+}
+
+/**
+ * 將 T-15 H1–H3 遙測與匯出面板掛載至除錯疊層預留之 telemetrySlot（不遮擋 1200×600 畫布）。
+ * 僅做唯讀遙測顯示、啟停開關與 JSON／CSV 匯出接線，絕不修改任何模擬狀態。
+ */
+export function mountTelemetryPanel(
+  slot: HTMLElement,
+  callbacks: TelemetryPanelCallbacks,
+): TelemetryPanelHandle {
+  ensureOverlayStyles();
+
+  // 清空插槽舊內容避免重複掛載
+  slot.textContent = '';
+
+  const titleRow = createEl('div', 'dbg-section-title');
+  titleRow.appendChild(createEl('span', undefined, 'H1–H3 遙測與匯出（T-15）'));
+  const statusBadgeEl = createEl('span', 'dbg-v-green', '● 收集中');
+  titleRow.appendChild(statusBadgeEl);
+  slot.appendChild(titleRow);
+
+  // 1. 操作按鈕列：啟停開關、匯出 JSON、匯出 CSV、清除歷史
+  const toolbar = createEl('div', 'dbg-btn-row');
+  const toggleEnabledBtn = createEl('button', 'dbg-btn dbg-btn-active', '停用遙測');
+  toggleEnabledBtn.type = 'button';
+  const exportJsonBtn = createEl('button', 'dbg-btn dbg-btn-primary', '匯出 JSON');
+  exportJsonBtn.type = 'button';
+  const exportCsvBtn = createEl('button', 'dbg-btn', '匯出 CSV');
+  exportCsvBtn.type = 'button';
+  const clearHistoryBtn = createEl('button', 'dbg-btn dbg-btn-warn', '清除歷史');
+  clearHistoryBtn.type = 'button';
+  toolbar.appendChild(toggleEnabledBtn);
+  toolbar.appendChild(exportJsonBtn);
+  toolbar.appendChild(exportCsvBtn);
+  toolbar.appendChild(clearHistoryBtn);
+  slot.appendChild(toolbar);
+
+  // 2. 當前輪 H1–H3 關鍵指標
+  const kvGrid = createEl('div', 'dbg-kv-grid');
+  const addKv = (label: string, valueClass = 'dbg-v'): HTMLElement => {
+    kvGrid.appendChild(createEl('span', 'dbg-k', label));
+    const valEl = createEl('span', valueClass, '-');
+    kvGrid.appendChild(valEl);
+    return valEl;
+  };
+
+  const valRound = addKv('輪次狀態');
+  const valSwaps = addKv('換位次數', 'dbg-v dbg-v-cyan');
+  const valSwapSources = addKv('換位來源');
+  const valDashes = addKv('衝刺統計');
+  const valHitsChain = addKv('受擊 / 連鎖', 'dbg-v dbg-v-amber');
+  const valH2 = addKv('H2 換位占比', 'dbg-v dbg-v-green');
+  const valH3 = addKv('H3 換位幀數', 'dbg-v dbg-v-purple');
+  const valHpDamage = addKv('血量 / 傷害');
+  slot.appendChild(kvGrid);
+
+  // 3. 每招吃招與迴避明細
+  slot.appendChild(createEl('div', 'dbg-k', '本輪每招吃招／成功迴避明細：'));
+  const perMoveEl = createEl('div', 'dbg-log-list', '（尚無資料）');
+  slot.appendChild(perMoveEl);
+
+  // 4. 累積輪次彙總
+  slot.appendChild(createEl('div', 'dbg-k', '已累積輪次彙總（含本輪）：'));
+  const overallEl = createEl('div', 'dbg-log-list', '（尚無資料）');
+  slot.appendChild(overallEl);
+
+  // 5. 操作回饋訊息欄
+  const msgEl = createEl(
+    'div',
+    'dbg-tuner-status',
+    '遙測事件獨立於 SimState 與雜湊；重置（R 或死亡）時自動封存已完成輪次。',
+  );
+  slot.appendChild(msgEl);
+
+  const setMessage = (text: string, kind: 'normal' | 'ok' | 'err' = 'normal'): void => {
+    msgEl.textContent = text;
+    msgEl.className =
+      kind === 'ok'
+        ? 'dbg-tuner-status ok'
+        : kind === 'err'
+          ? 'dbg-tuner-status err'
+          : 'dbg-tuner-status';
+  };
+
+  let latestEnabled = true;
+  let lastPerMoveText = '';
+  let lastOverallText = '';
+
+  toggleEnabledBtn.addEventListener('click', () => {
+    const nextEnabled = !latestEnabled;
+    callbacks.onSetEnabled(nextEnabled);
+    latestEnabled = nextEnabled;
+    setMessage(
+      nextEnabled ? '已啟用 H1–H3 遙測收集。' : '已停用遙測收集（不影響模擬與狀態雜湊）。',
+      nextEnabled ? 'ok' : 'normal',
+    );
+    toggleEnabledBtn.blur();
+  });
+
+  exportJsonBtn.addEventListener('click', () => {
+    try {
+      const snap = callbacks.getSnapshot();
+      const filename = downloadTelemetryJson(snap);
+      setMessage(
+        `已下載 ${filename}（已封存 ${snap.completedRounds.length} 輪・LF 換行）。`,
+        'ok',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setMessage(`匯出 JSON 失敗：${msg}`, 'err');
+    }
+    exportJsonBtn.blur();
+  });
+
+  exportCsvBtn.addEventListener('click', () => {
+    try {
+      const snap = callbacks.getSnapshot();
+      const filename = downloadTelemetryCsv(snap);
+      setMessage(
+        `已下載 ${filename}（已封存 ${snap.completedRounds.length} 輪＋本輪・LF 換行）。`,
+        'ok',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setMessage(`匯出 CSV 失敗：${msg}`, 'err');
+    }
+    exportCsvBtn.blur();
+  });
+
+  clearHistoryBtn.addEventListener('click', () => {
+    callbacks.onClearHistory();
+    setMessage('已清除所有遙測歷史輪次並將本輪歸零。', 'normal');
+    clearHistoryBtn.blur();
+  });
+
+  return {
+    update(snapshot: TelemetrySnapshot): void {
+      latestEnabled = snapshot.enabled;
+      const summary = formatTelemetryPanelSummary(snapshot);
+
+      statusBadgeEl.textContent = summary.statusLabel;
+      statusBadgeEl.className = snapshot.enabled ? 'dbg-v-green' : 'dbg-v-muted';
+      toggleEnabledBtn.textContent = snapshot.enabled ? '停用遙測' : '啟用遙測';
+      toggleEnabledBtn.className = snapshot.enabled ? 'dbg-btn dbg-btn-active' : 'dbg-btn';
+
+      valRound.textContent = summary.roundText;
+      valSwaps.textContent = summary.swapsText;
+      valSwapSources.textContent = summary.swapSourcesText;
+      valDashes.textContent = summary.dashesText;
+      valHitsChain.textContent = summary.hitsChainText;
+      valH2.textContent = summary.h2Text;
+      valH3.textContent = summary.h3Text;
+      valHpDamage.textContent = summary.hpDamageText;
+
+      const nextPerMoveText = summary.perMoveLines.join('\n');
+      if (nextPerMoveText !== lastPerMoveText) {
+        lastPerMoveText = nextPerMoveText;
+        perMoveEl.textContent = nextPerMoveText;
+      }
+
+      if (summary.overallText !== lastOverallText) {
+        lastOverallText = summary.overallText;
+        overallEl.textContent = summary.overallText;
+      }
     },
 
     destroy(): void {

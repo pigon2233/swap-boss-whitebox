@@ -19,6 +19,7 @@ import {
   tickBossTimers,
   type BossState,
 } from './boss/boss';
+import type { BossMoveId } from './boss/moves';
 import {
   createEmptyInputBuffer,
   tickInputBuffer,
@@ -44,6 +45,7 @@ import {
   INITIAL_MARKER_ID,
   tickPlaceMarkerCooldown,
   type MarkerPoint,
+  type MarkerSlot,
 } from './marker';
 import { resolvePlayerMeleeHits } from './melee';
 import {
@@ -68,6 +70,23 @@ import {
   stepSwapMoveAndPush,
   tickSwapInterval,
 } from './swap';
+import {
+  createBossDamagedEvent,
+  createBossDefeatedEvent,
+  createBossMoveEndedEvent,
+  createBossMoveStartedEvent,
+  createBossSegmentEndedEvent,
+  createBossSegmentStartedEvent,
+  createDashStartedEvent,
+  createPlayerDamagedEvent,
+  createPlayerDiedEvent,
+  createRoundResetEvent,
+  createSwapCancelledEvent,
+  createSwapCompletedEvent,
+  createSwapInputEvent,
+  createSwapStartedEvent,
+  type TelemetryEvent,
+} from './telemetry-events';
 import { createHazardZone, type HazardZone, type WorldData } from './world';
 
 /** 固定每幀更新順序（對應 GDD 第 9.2 節硬規則）。 */
@@ -82,11 +101,12 @@ export const STEP_STAGE_ORDER = [
 
 export type StepStageName = (typeof STEP_STAGE_ORDER)[number];
 
-/** 單幀模擬結果：全新不可變狀態 ＋ 附加輸出事件與命中紀錄（附加輸出不納入狀態雜湊）。 */
+/** 單幀模擬結果：全新不可變狀態 ＋ 附加輸出事件、命中紀錄與遙測事件（附加輸出皆不屬於模擬狀態、不納入狀態雜湊）。 */
 export interface StepResult {
   readonly state: SimState;
   readonly events: readonly SimEvent[];
   readonly attackHits: readonly AttackHitResult[];
+  readonly telemetryEvents: readonly TelemetryEvent[];
 }
 
 /** 傳遞給各階段的唯讀上下文快照。 */
@@ -155,6 +175,124 @@ interface WorkingStepState {
   boss: BossState;
   events: SimEvent[];
   attackHits: AttackHitResult[];
+  telemetryEvents: TelemetryEvent[];
+}
+
+/** 依階段 3 Boss 狀態機前後快照產出純遙測附加事件（不影響任何模擬狀態）。 */
+function emitBossStage3Telemetry(
+  preBoss: BossState,
+  postBoss: BossState,
+  playerAlive: boolean,
+  frame: number,
+  out: TelemetryEvent[],
+): void {
+  const segmentEnded =
+    preBoss.phase === 'active' &&
+    preBoss.currentMove !== null &&
+    (postBoss.phase !== 'active' ||
+      postBoss.segmentIndex !== preBoss.segmentIndex ||
+      postBoss.attackInstanceId !== preBoss.attackInstanceId ||
+      postBoss.currentMove !== preBoss.currentMove);
+
+  if (segmentEnded && preBoss.currentMove !== null) {
+    out.push(
+      createBossSegmentEndedEvent(
+        frame,
+        preBoss.currentMove,
+        preBoss.segmentIndex,
+        preBoss.attackInstanceId,
+        playerAlive,
+      ),
+    );
+  }
+
+  const exitedRecovery =
+    preBoss.phase === 'recovery' &&
+    (postBoss.currentMove !== preBoss.currentMove ||
+      postBoss.phase !== 'recovery' ||
+      postBoss.phaseFrame < preBoss.phaseFrame);
+  const exitedActiveToNextMove =
+    preBoss.phase === 'active' && postBoss.currentMove !== preBoss.currentMove;
+
+  if ((exitedRecovery || exitedActiveToNextMove) && preBoss.currentMove !== null) {
+    out.push(createBossMoveEndedEvent(frame, preBoss.currentMove, false));
+  }
+
+  const startedNewMove =
+    postBoss.currentMove !== null &&
+    postBoss.phase !== 'dead' &&
+    (preBoss.phase === 'opening' ||
+      preBoss.currentMove === null ||
+      exitedRecovery ||
+      exitedActiveToNextMove);
+
+  if (startedNewMove && postBoss.currentMove !== null) {
+    out.push(createBossMoveStartedEvent(frame, postBoss.currentMove, postBoss.phase));
+  }
+
+  const segmentStarted =
+    postBoss.phase === 'active' &&
+    postBoss.currentMove !== null &&
+    (preBoss.phase !== 'active' ||
+      postBoss.segmentIndex !== preBoss.segmentIndex ||
+      postBoss.attackInstanceId !== preBoss.attackInstanceId ||
+      postBoss.currentMove !== preBoss.currentMove);
+
+  if (segmentStarted && postBoss.currentMove !== null) {
+    out.push(
+      createBossSegmentStartedEvent(
+        frame,
+        postBoss.currentMove,
+        postBoss.segmentIndex,
+        postBoss.attackInstanceId,
+      ),
+    );
+  }
+}
+
+/** 依階段 3 玩家狀態機轉換事件產出純遙測附加事件（換位啟動／完成、衝刺啟動、傳送致命死亡）。 */
+function emitPlayerStage3Telemetry(
+  smEvents: readonly SimEvent[],
+  prePlayer: PlayerState,
+  preInputBuffer: InputBufferState,
+  postPlayer: PlayerState,
+  postBoss: BossState,
+  out: TelemetryEvent[],
+): void {
+  for (let i = 0; i < smEvents.length; i++) {
+    const ev = smEvents[i];
+    if (
+      ev.from === 'Swap' &&
+      (ev.reason === 'swap_end' ||
+        ev.reason === 'swap_pending_hurt' ||
+        ev.reason === 'swap_fatal_damage')
+    ) {
+      out.push(
+        createSwapCompletedEvent(ev.frame, prePlayer.swap.targetMarkerId, ev.to, ev.reason),
+      );
+      if (ev.to === 'Dead') {
+        out.push(createPlayerDiedEvent(ev.frame, postBoss.hp, postBoss.maxHp, ev.reason));
+      }
+    }
+
+    if (ev.to === 'Swap') {
+      const slot: MarkerSlot = preInputBuffer.action === 'swap2' ? 2 : 1;
+      const inputFrame =
+        preInputBuffer.pressedFrame >= 0 ? preInputBuffer.pressedFrame : ev.frame;
+      out.push(
+        createSwapStartedEvent(
+          ev.frame,
+          inputFrame,
+          slot,
+          postPlayer.swap.targetMarkerId,
+          ev.from,
+          ev.reason,
+        ),
+      );
+    } else if (ev.to === 'IDash' || ev.to === 'NormalDash') {
+      out.push(createDashStartedEvent(ev.frame, ev.to, ev.from, ev.reason));
+    }
+  }
 }
 
 function clonePlayerForStep(player: PlayerState): PlayerState {
@@ -290,10 +428,20 @@ export function step(
       reason: 'reset_input',
       transitionFrame: currentFrame,
     });
+    const resetTelemetry = createRoundResetEvent({
+      frame: currentFrame,
+      reason: 'reset_input',
+      playerHpBefore: state.player.hp,
+      playerMaxHp: config.player.hp,
+      bossHpBefore: state.boss.hp,
+      bossMaxHp: state.boss.maxHp,
+      seed: state.rng.seed,
+    });
     return {
       state: resetResult.state,
       events: [resetResult.event],
       attackHits: [],
+      telemetryEvents: [resetTelemetry],
     };
   }
 
@@ -309,6 +457,7 @@ export function step(
     boss: cloneBossState(state.boss),
     events: [],
     attackHits: [],
+    telemetryEvents: [],
   };
 
   applyStageHook(
@@ -325,6 +474,15 @@ export function step(
   if (working.player.state === 'Dead') {
     working.inputBuffer = createEmptyInputBuffer();
   } else {
+    if ((input.pressed & INPUT_BITS.SWAP_1) !== 0) {
+      working.telemetryEvents.push(
+        createSwapInputEvent(currentFrame, 1, state.hitstopFrames > 0),
+      );
+    } else if ((input.pressed & INPUT_BITS.SWAP_2) !== 0) {
+      working.telemetryEvents.push(
+        createSwapInputEvent(currentFrame, 2, state.hitstopFrames > 0),
+      );
+    }
     working.inputBuffer = writeInputBuffer(
       working.inputBuffer,
       input.pressed,
@@ -367,6 +525,7 @@ export function step(
       state: frozenNextState,
       events: working.events,
       attackHits: [],
+      telemetryEvents: working.telemetryEvents,
     };
   }
 
@@ -374,6 +533,10 @@ export function step(
   const wasOnGround = working.player.onGround;
   let moveFlags: PlayerFrameMoveFlags = NO_PLAYER_FRAME_MOVE_FLAGS;
   if (world !== undefined) {
+    const prePlayerForTelemetry = working.player;
+    const preInputBufferForTelemetry = working.inputBuffer;
+    const preBossForTelemetry = working.boss;
+
     const smResult = stepPlayerStateMachine(
       working.player,
       working.inputBuffer,
@@ -406,6 +569,25 @@ export function step(
     working.boss = bossSmResult.boss;
     working.rng = bossSmResult.rng;
     working.nextAttackInstanceId = bossSmResult.nextAttackInstanceId;
+
+    // 遙測附加事件順序：先結算 Boss 階段轉換（含判定結束與新招開始），再記錄本幀玩家動作（換位／衝刺）
+    const playerAliveForBossSegment =
+      prePlayerForTelemetry.state !== 'Dead' && working.player.state !== 'Dead';
+    emitBossStage3Telemetry(
+      preBossForTelemetry,
+      working.boss,
+      playerAliveForBossSegment,
+      currentFrame,
+      working.telemetryEvents,
+    );
+    emitPlayerStage3Telemetry(
+      smResult.events,
+      prePlayerForTelemetry,
+      preInputBufferForTelemetry,
+      working.player,
+      working.boss,
+      working.telemetryEvents,
+    );
   } else if (
     working.player.state === 'HurtStun' &&
     working.player.stateFrame >=
@@ -435,6 +617,7 @@ export function step(
   // 階段 4：移動與碰撞（提供 world 時執行 4F 換位推擠、基礎移動、硬直移動與 Dead 鎖定）
   if (world !== undefined) {
     if (working.player.state === 'Swap') {
+      const swapTargetMarkerIdBeforePush = working.player.swap.targetMarkerId;
       const swapMoveResult = stepSwapMoveAndPush(
         working.player,
         working.markers,
@@ -449,6 +632,25 @@ export function step(
         working.nextMarkerId = INITIAL_MARKER_ID;
       }
       appendEvents(working.events, swapMoveResult.events);
+      if (swapMoveResult.cancelled) {
+        const cancelReason =
+          swapMoveResult.events.length > 0
+            ? swapMoveResult.events[0].reason
+            : 'swap_cancel_blocked';
+        working.telemetryEvents.push(
+          createSwapCancelledEvent(currentFrame, swapTargetMarkerIdBeforePush, cancelReason),
+        );
+        if (swapMoveResult.fatalCleared) {
+          working.telemetryEvents.push(
+            createPlayerDiedEvent(
+              currentFrame,
+              working.boss.hp,
+              working.boss.maxHp,
+              cancelReason,
+            ),
+          );
+        }
+      }
     } else {
       const moveResult = stepPlayerMoveAndCollide(
         working.player,
@@ -499,7 +701,36 @@ export function step(
     );
     working.player = meleeHitResult.player;
     if (world !== undefined && meleeHitResult.hits.length > 0) {
+      const bossHpBeforeMelee = working.boss.hp;
+      const bossPhaseBeforeMelee = working.boss.phase;
+      const bossMoveBeforeMelee = working.boss.currentMove;
       working.boss = applyPlayerMeleeHitsToBoss(working.boss, meleeHitResult.hits);
+      const damageDealtToBoss = assertSafeInteger(
+        bossHpBeforeMelee - working.boss.hp,
+        'damageDealtToBoss',
+      );
+      if (damageDealtToBoss > 0) {
+        working.telemetryEvents.push(
+          createBossDamagedEvent({
+            frame: currentFrame,
+            damageDealt: damageDealtToBoss,
+            bossHpBefore: bossHpBeforeMelee,
+            bossHpAfter: working.boss.hp,
+            bossMaxHp: working.boss.maxHp,
+            fatal: working.boss.hp === 0,
+          }),
+        );
+      }
+      if (bossPhaseBeforeMelee !== 'dead' && working.boss.phase === 'dead') {
+        if (bossMoveBeforeMelee !== null) {
+          working.telemetryEvents.push(
+            createBossMoveEndedEvent(currentFrame, bossMoveBeforeMelee, true),
+          );
+        }
+        working.telemetryEvents.push(
+          createBossDefeatedEvent(currentFrame, working.player.hp, working.boss.maxHp),
+        );
+      }
     }
     for (let i = 0; i < meleeHitResult.hits.length; i++) {
       const hit = meleeHitResult.hits[i];
@@ -528,6 +759,9 @@ export function step(
       effectiveDamageSources.push(damageSources[i]);
     }
   }
+  let bossActiveAttackId = 0;
+  let bossActiveMove: BossMoveId | null = null;
+  let bossActiveSegment = 0;
   if (world !== undefined) {
     const bossSources = buildBossDamageSourcesForPlayer(
       working.boss,
@@ -535,6 +769,11 @@ export function step(
       world,
       config,
     );
+    if (bossSources.length > 0 && working.boss.currentMove !== null) {
+      bossActiveAttackId = working.boss.attackInstanceId;
+      bossActiveMove = working.boss.currentMove;
+      bossActiveSegment = working.boss.segmentIndex;
+    }
     for (let i = 0; i < bossSources.length; i++) {
       effectiveDamageSources.push(bossSources[i]);
     }
@@ -546,6 +785,7 @@ export function step(
     // 傳送中受擊與 Hazard 落點判定（GDD 第 2.2、10.4、10.5 節）：
     // 立即扣血並記錄待處理受擊，但不中斷換位，硬直／擊退／65F 無敵／Dead 延後至第 5 幀套用。
     if (effectiveDamageSources.length > 0 || effectiveHazards.length > 0) {
+      const playerHpBeforeSwapDmg = working.player.hp;
       const swapDmgResult = resolveSwapTeleportDamage(
         working.player,
         effectiveDamageSources,
@@ -553,6 +793,31 @@ export function step(
       );
       working.player = swapDmgResult.player;
       if (swapDmgResult.hit && swapDmgResult.damageTaken > 0) {
+        const hitIds = swapDmgResult.player.hitAttackInstanceIds;
+        const hitAttackId = swapDmgResult.fromHazard
+          ? null
+          : hitIds.length > 0
+            ? hitIds[hitIds.length - 1]
+            : null;
+        const fromBoss =
+          !swapDmgResult.fromHazard &&
+          bossActiveMove !== null &&
+          hitAttackId !== null &&
+          hitAttackId === bossActiveAttackId;
+        working.telemetryEvents.push(
+          createPlayerDamagedEvent({
+            frame: currentFrame,
+            damageTaken: swapDmgResult.damageTaken,
+            playerHpBefore: playerHpBeforeSwapDmg,
+            playerHpAfter: swapDmgResult.player.hp,
+            fatal: swapDmgResult.fatal,
+            duringSwap: true,
+            sourceKind: swapDmgResult.fromHazard ? 'hazard' : fromBoss ? 'boss' : 'external',
+            bossMove: fromBoss ? bossActiveMove : null,
+            bossSegmentIndex: fromBoss ? bossActiveSegment : 0,
+            attackInstanceId: hitAttackId,
+          }),
+        );
         working.hitstopFrames = Math.max(
           working.hitstopFrames,
           config.feedback.hitstopHurtFrames,
@@ -561,6 +826,7 @@ export function step(
     }
   } else if (effectiveDamageSources.length > 0) {
     const prevStateBeforeDamage = working.player.state;
+    const playerHpBeforeDmg = working.player.hp;
     const dmgResult = resolvePlayerDamage(
       working.player,
       effectiveDamageSources,
@@ -572,9 +838,38 @@ export function step(
     if (dmgResult.hit) {
       hurtAppliedThisFrame = true;
       if (dmgResult.damageTaken > 0) {
+        const hitAttackId = dmgResult.hitAttackInstanceId;
+        const fromBoss =
+          bossActiveMove !== null &&
+          hitAttackId !== null &&
+          hitAttackId === bossActiveAttackId;
+        working.telemetryEvents.push(
+          createPlayerDamagedEvent({
+            frame: currentFrame,
+            damageTaken: dmgResult.damageTaken,
+            playerHpBefore: playerHpBeforeDmg,
+            playerHpAfter: dmgResult.player.hp,
+            fatal: dmgResult.fatal,
+            duringSwap: false,
+            sourceKind: fromBoss ? 'boss' : 'external',
+            bossMove: fromBoss ? bossActiveMove : null,
+            bossSegmentIndex: fromBoss ? bossActiveSegment : 0,
+            attackInstanceId: hitAttackId,
+          }),
+        );
         working.hitstopFrames = Math.max(
           working.hitstopFrames,
           config.feedback.hitstopHurtFrames,
+        );
+      }
+      if (dmgResult.fatal) {
+        working.telemetryEvents.push(
+          createPlayerDiedEvent(
+            currentFrame,
+            working.boss.hp,
+            working.boss.maxHp,
+            'fatal_damage',
+          ),
         );
       }
       // 受擊進入 HurtStun／Dead 時清除進行中的平 A 子狀態與作用中判定框
@@ -697,10 +992,22 @@ export function step(
       },
     );
     working.events.push(resetResult.event);
+    working.telemetryEvents.push(
+      createRoundResetEvent({
+        frame: currentFrame,
+        reason: 'death_auto_reset',
+        playerHpBefore: working.player.hp,
+        playerMaxHp: config.player.hp,
+        bossHpBefore: working.boss.hp,
+        bossMaxHp: working.boss.maxHp,
+        seed: state.rng.seed,
+      }),
+    );
     return {
       state: resetResult.state,
       events: working.events,
       attackHits: working.attackHits,
+      telemetryEvents: working.telemetryEvents,
     };
   }
 
@@ -727,5 +1034,6 @@ export function step(
     state: nextState,
     events: working.events,
     attackHits: working.attackHits,
+    telemetryEvents: working.telemetryEvents,
   };
 }
