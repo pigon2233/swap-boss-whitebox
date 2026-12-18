@@ -36,6 +36,7 @@ import {
   type PlayerDashState,
   type PlayerMeleeState,
   type PlayerState,
+  type PlayerSwapState,
   type SimState,
   type SpawnPoint,
 } from '../src/sim/state';
@@ -388,6 +389,24 @@ const EXPECTED_PLAYER_DASH_KEYS: ExactKeyMap<PlayerDashState> = {
   airNormalDashUsesLeft: true,
 };
 
+const EXPECTED_PLAYER_SWAP_KEYS: ExactKeyMap<PlayerSwapState> = {
+  intervalFrames: true,
+  targetMarkerId: true,
+  originX: true,
+  originY: true,
+  originFootX: true,
+  originFootY: true,
+  targetX: true,
+  targetY: true,
+  savedVx: true,
+  savedVy: true,
+  movedToTarget: true,
+  hazardHitApplied: true,
+  pendingHit: true,
+  pendingHitFatal: true,
+  pendingKnockbackDir: true,
+};
+
 const EXPECTED_PLAYER_STATE_KEYS: ExactKeyMap<PlayerState> = {
   state: true,
   stateFrame: true,
@@ -412,6 +431,7 @@ const EXPECTED_PLAYER_STATE_KEYS: ExactKeyMap<PlayerState> = {
   dash: true,
   activeHitboxes: true,
   placeMarkerCooldownFrames: true,
+  swap: true,
 };
 
 /** 遞迴收集物件所有葉節點與陣列欄位路徑（供執行期偵測任何漏測或新增欄位）。 */
@@ -523,6 +543,23 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
           ),
         ],
         placeMarkerCooldownFrames: 120,
+        swap: {
+          intervalFrames: 6,
+          targetMarkerId: 2,
+          originX: pxToFixed(210),
+          originY: pxToFixed(390),
+          originFootX: pxToFixed(220),
+          originFootY: pxToFixed(430),
+          targetX: pxToFixed(310),
+          targetY: pxToFixed(420),
+          savedVx: 512,
+          savedVy: -768,
+          movedToTarget: false,
+          hazardHitApplied: false,
+          pendingHit: true,
+          pendingHitFatal: false,
+          pendingKnockbackDir: -1,
+        },
       },
     };
   }
@@ -727,6 +764,111 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
         placeMarkerCooldownFrames: b.player.placeMarkerCooldownFrames + 1,
       },
     }),
+    'player.swap.intervalFrames': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, intervalFrames: b.player.swap.intervalFrames + 1 },
+      },
+    }),
+    'player.swap.targetMarkerId': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, targetMarkerId: b.player.swap.targetMarkerId + 1 },
+      },
+    }),
+    'player.swap.originX': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, originX: b.player.swap.originX + 1 },
+      },
+    }),
+    'player.swap.originY': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, originY: b.player.swap.originY + 1 },
+      },
+    }),
+    'player.swap.originFootX': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, originFootX: b.player.swap.originFootX + 1 },
+      },
+    }),
+    'player.swap.originFootY': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, originFootY: b.player.swap.originFootY + 1 },
+      },
+    }),
+    'player.swap.targetX': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, targetX: b.player.swap.targetX + 1 },
+      },
+    }),
+    'player.swap.targetY': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, targetY: b.player.swap.targetY + 1 },
+      },
+    }),
+    'player.swap.savedVx': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, savedVx: b.player.swap.savedVx + 1 },
+      },
+    }),
+    'player.swap.savedVy': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, savedVy: b.player.swap.savedVy + 1 },
+      },
+    }),
+    'player.swap.movedToTarget': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, movedToTarget: !b.player.swap.movedToTarget },
+      },
+    }),
+    'player.swap.hazardHitApplied': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, hazardHitApplied: !b.player.swap.hazardHitApplied },
+      },
+    }),
+    'player.swap.pendingHit': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, pendingHit: !b.player.swap.pendingHit },
+      },
+    }),
+    'player.swap.pendingHitFatal': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, pendingHitFatal: !b.player.swap.pendingHitFatal },
+      },
+    }),
+    'player.swap.pendingKnockbackDir': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        swap: { ...b.player.swap, pendingKnockbackDir: 1 },
+      },
+    }),
   };
 
   it('編譯期鍵集合與執行期 SimState 所有葉節點／陣列欄位完全一致（新增未納入雜湊欄位時必失敗）', () => {
@@ -755,6 +897,9 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
     );
     expect(Object.keys(initialState.player.dash).sort()).toEqual(
       Object.keys(EXPECTED_PLAYER_DASH_KEYS).sort(),
+    );
+    expect(Object.keys(initialState.player.swap).sort()).toEqual(
+      Object.keys(EXPECTED_PLAYER_SWAP_KEYS).sort(),
     );
 
     // 執行期遞迴列舉真實 SimState（初始狀態與完整狀態），雙向斷言零遺漏、零幽靈鍵

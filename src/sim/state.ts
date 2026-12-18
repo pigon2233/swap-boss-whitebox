@@ -102,6 +102,40 @@ export interface PlayerDashState {
   readonly airNormalDashUsesLeft: number;
 }
 
+/** 玩家 4F 換位傳送子狀態（GDD 第 2.2、8、10.4、10.5 節）。 */
+export interface PlayerSwapState {
+  /** 兩次成功換位之間的剩餘間隔幀數（0 代表可發動；從換位開始幀起算，推擠失敗取消時歸 0）。 */
+  readonly intervalFrames: number;
+  /** 進行中換位的目標紀錄點 ID（0 代表非換位中；>= 1 代表有效 MarkerPoint.id）。 */
+  readonly targetMarkerId: number;
+  /** 換位開始時玩家原位碰撞盒左上角 x（定點整數；非換位中為 0）。 */
+  readonly originX: number;
+  /** 換位開始時玩家原位碰撞盒左上角 y（定點整數；非換位中為 0）。 */
+  readonly originY: number;
+  /** 換位開始時玩家原腳下中心 x（第 3 幀紀錄點移入位置；非換位中為 0）。 */
+  readonly originFootX: number;
+  /** 換位開始時玩家原腳底 y（第 3 幀紀錄點移入位置；非換位中為 0）。 */
+  readonly originFootY: number;
+  /** 目標紀錄點對應的玩家碰撞盒左上角 x（定點整數；非換位中為 0）。 */
+  readonly targetX: number;
+  /** 目標紀錄點對應的玩家碰撞盒左上角 y（定點整數；非換位中為 0）。 */
+  readonly targetY: number;
+  /** 4F 傳送期間凍結保留的原始水平速度（第 5 幀或取消時還原；非換位中為 0）。 */
+  readonly savedVx: number;
+  /** 4F 傳送期間凍結保留的原始垂直速度（第 5 幀或取消時還原；非換位中為 0）。 */
+  readonly savedVy: number;
+  /** 第 3 幀是否已成功將玩家與受擊框移至目標點（第 1–2 幀為 false，第 3–4 幀為 true）。 */
+  readonly movedToTarget: boolean;
+  /** 本次傳送途中是否已結算過 Hazard 區傷害（避免同一場換位在第 3–4 幀重複扣血）。 */
+  readonly hazardHitApplied: boolean;
+  /** 傳送途中是否累積待處理受擊（第 5 幀傳送結束後套用硬直與擊退，或致命進 Dead）。 */
+  readonly pendingHit: boolean;
+  /** 傳送途中累積的待處理受擊是否導致 HP 歸零（跑完 4F 後於第 5 幀進入 Dead）。 */
+  readonly pendingHitFatal: boolean;
+  /** 傳送途中待處理受擊的擊退水平方向（-1 向左、1 向右、0 無待處理擊退）。 */
+  readonly pendingKnockbackDir: AxisValue;
+}
+
 /** 初始攻擊實例識別碼起始值（結構常數：正整數單調遞增）。 */
 export const INITIAL_ATTACK_INSTANCE_ID = 1;
 
@@ -133,6 +167,31 @@ export function createInitialDashState(config: TunablesConfig): PlayerDashState 
     iDashCooldownFrames: 0,
     normalDashCooldownFrames: 0,
     airNormalDashUsesLeft: airUses,
+  };
+}
+
+/** 建立初始（或已結束）換位子狀態（可選保留剩餘換位間隔幀數）。 */
+export function createInitialSwapState(intervalFrames = 0): PlayerSwapState {
+  const safeInterval = assertSafeInteger(intervalFrames, 'swap.intervalFrames');
+  if (safeInterval < 0) {
+    throw new Error(`swap.intervalFrames 不可為負數，實際值：${safeInterval}`);
+  }
+  return {
+    intervalFrames: safeInterval,
+    targetMarkerId: 0,
+    originX: 0,
+    originY: 0,
+    originFootX: 0,
+    originFootY: 0,
+    targetX: 0,
+    targetY: 0,
+    savedVx: 0,
+    savedVy: 0,
+    movedToTarget: false,
+    hazardHitApplied: false,
+    pendingHit: false,
+    pendingHitFatal: false,
+    pendingKnockbackDir: 0,
   };
 }
 
@@ -172,6 +231,8 @@ export interface PlayerState {
   readonly activeHitboxes: readonly AttackHitbox[];
   /** 放置紀錄點剩餘冷卻幀數（0 代表就緒；僅於戰鬥中倒數，脫戰立即重置為 0，GDD 第 3、8 節）。 */
   readonly placeMarkerCooldownFrames: number;
+  /** 4F 換位傳送與換位間隔子狀態（GDD 第 2.2、8、10.4、10.5 節）。 */
+  readonly swap: PlayerSwapState;
 }
 
 /** 頂層模擬狀態（RNG 內部狀態、上一幀輸入遮罩、單格輸入緩衝、戰鬥狀態與場上紀錄點皆置於模擬狀態內）。 */
@@ -267,6 +328,7 @@ function buildInitialPlayerState(
     dash: createInitialDashState(config),
     activeHitboxes: [],
     placeMarkerCooldownFrames: 0,
+    swap: createInitialSwapState(),
   };
 }
 
@@ -476,6 +538,47 @@ export function assertSimStateIntegers(state: SimState): void {
   if (p.placeMarkerCooldownFrames < 0) {
     throw new Error(
       `player.placeMarkerCooldownFrames 不可為負數，實際值：${p.placeMarkerCooldownFrames}`,
+    );
+  }
+
+  // 驗證 4F 換位子狀態
+  if (p.swap.intervalFrames < 0) {
+    throw new Error(
+      `player.swap.intervalFrames 不可為負數，實際值：${p.swap.intervalFrames}`,
+    );
+  }
+  if (p.swap.targetMarkerId < 0) {
+    throw new Error(
+      `player.swap.targetMarkerId 不可為負數，實際值：${p.swap.targetMarkerId}`,
+    );
+  }
+  if (typeof p.swap.movedToTarget !== 'boolean') {
+    throw new Error(
+      `player.swap.movedToTarget 必須為布林值，實際型別：${typeof p.swap.movedToTarget}`,
+    );
+  }
+  if (typeof p.swap.hazardHitApplied !== 'boolean') {
+    throw new Error(
+      `player.swap.hazardHitApplied 必須為布林值，實際型別：${typeof p.swap.hazardHitApplied}`,
+    );
+  }
+  if (typeof p.swap.pendingHit !== 'boolean') {
+    throw new Error(
+      `player.swap.pendingHit 必須為布林值，實際型別：${typeof p.swap.pendingHit}`,
+    );
+  }
+  if (typeof p.swap.pendingHitFatal !== 'boolean') {
+    throw new Error(
+      `player.swap.pendingHitFatal 必須為布林值，實際型別：${typeof p.swap.pendingHitFatal}`,
+    );
+  }
+  if (
+    p.swap.pendingKnockbackDir !== -1 &&
+    p.swap.pendingKnockbackDir !== 0 &&
+    p.swap.pendingKnockbackDir !== 1
+  ) {
+    throw new Error(
+      `player.swap.pendingKnockbackDir 必須為 -1、0 或 1，實際值：${String(p.swap.pendingKnockbackDir)}`,
     );
   }
 }

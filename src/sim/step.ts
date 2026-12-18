@@ -47,10 +47,16 @@ import type { RngState } from './rng';
 import {
   assertSimStateIntegers,
   createIdleMeleeState,
+  createInitialSwapState,
   resetWhiteboxState,
   type PlayerState,
   type SimState,
 } from './state';
+import {
+  resolveSwapTeleportDamage,
+  stepSwapMoveAndPush,
+  tickSwapInterval,
+} from './swap';
 import { createHazardZone, type HazardZone, type WorldData } from './world';
 
 /** 固定每幀更新順序（對應 GDD 第 9.2 節硬規則）。 */
@@ -148,6 +154,9 @@ function clonePlayerForStep(player: PlayerState): PlayerState {
       ...player.dash,
     },
     activeHitboxes: [...player.activeHitboxes],
+    swap: {
+      ...player.swap,
+    },
   };
 }
 
@@ -355,19 +364,36 @@ export function step(
     hooks?.onStateMachine,
   );
 
-  // 階段 4：移動與碰撞（提供 world 時執行玩家基礎移動、硬直移動與 Dead 鎖定）
+  // 階段 4：移動與碰撞（提供 world 時執行 4F 換位推擠、基礎移動、硬直移動與 Dead 鎖定）
   if (world !== undefined) {
-    const moveResult = stepPlayerMoveAndCollide(
-      working.player,
-      input,
-      world,
-      currentFrame,
-      config,
-      wasOnGround,
-      moveFlags,
-    );
-    working.player = moveResult.player;
-    appendEvents(working.events, moveResult.events);
+    if (working.player.state === 'Swap') {
+      const swapMoveResult = stepSwapMoveAndPush(
+        working.player,
+        working.markers,
+        world,
+        currentFrame,
+        config,
+      );
+      working.player = swapMoveResult.player;
+      working.markers = cloneMarkers(swapMoveResult.markers);
+      if (swapMoveResult.fatalCleared) {
+        working.inputBuffer = createEmptyInputBuffer();
+        working.nextMarkerId = INITIAL_MARKER_ID;
+      }
+      appendEvents(working.events, swapMoveResult.events);
+    } else {
+      const moveResult = stepPlayerMoveAndCollide(
+        working.player,
+        input,
+        world,
+        currentFrame,
+        config,
+        wasOnGround,
+        moveFlags,
+      );
+      working.player = moveResult.player;
+      appendEvents(working.events, moveResult.events);
+    }
   }
   applyStageHook(
     'move_and_collide',
@@ -399,7 +425,18 @@ export function step(
 
   let hurtAppliedThisFrame = false;
   let dashInterruptedByHitThisFrame = false;
-  if (damageSources !== undefined && damageSources.length > 0) {
+  if (working.player.state === 'Swap') {
+    // 傳送中受擊與 Hazard 落點判定（GDD 第 2.2、10.4、10.5 節）：
+    // 立即扣血並記錄待處理受擊，但不中斷換位，硬直／擊退／65F 無敵／Dead 延後至第 5 幀套用。
+    if ((damageSources !== undefined && damageSources.length > 0) || effectiveHazards.length > 0) {
+      const swapDmgResult = resolveSwapTeleportDamage(
+        working.player,
+        damageSources ?? [],
+        effectiveHazards,
+      );
+      working.player = swapDmgResult.player;
+    }
+  } else if (damageSources !== undefined && damageSources.length > 0) {
     const prevStateBeforeDamage = working.player.state;
     const dmgResult = resolvePlayerDamage(
       working.player,
@@ -446,6 +483,7 @@ export function step(
         working.player = {
           ...working.player,
           placeMarkerCooldownFrames: 0,
+          swap: createInitialSwapState(0),
         };
       }
     }
@@ -469,11 +507,12 @@ export function step(
     working.player = tickPlayerMoveTimers(working.player, wasOnGround, moveFlags);
   }
 
-  // 6c. 衝刺與放置紀錄點冷卻（僅於戰鬥中倒數，脫戰放置冷卻立即重置，GDD 第 3、8、10.3 節）、獨立無敵幀與狀態幀計數器
+  // 6c. 衝刺、放置紀錄點冷卻與 8F 換位間隔倒數、獨立無敵幀與狀態幀計數器
   if (!dashInterruptedByHitThisFrame) {
     working.player = tickDashCooldowns(working.player, working.inCombat);
   }
   working.player = tickPlaceMarkerCooldown(working.player, working.inCombat);
+  working.player = tickSwapInterval(working.player);
   // 若本幀階段 5 剛觸發受擊進入 HurtStun／Dead，則保留剛設定的 invulnFrames 與 stateFrame (0)，
   // 使下一幀成為完整 20F 硬直／65F 無敵／60F 死亡自動重置倒數的第 1 幀。
   if (!hurtAppliedThisFrame) {

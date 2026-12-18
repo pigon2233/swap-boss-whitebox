@@ -341,6 +341,9 @@ export function tryPlaceMarker(
     },
     activeHitboxes: [],
     placeMarkerCooldownFrames: nextCooldown,
+    swap: {
+      ...player.swap,
+    },
   };
 
   let nextPlayer = updatedBase;
@@ -411,7 +414,88 @@ export function tickPlaceMarkerCooldown(
     },
     activeHitboxes: [...player.activeHitboxes],
     placeMarkerCooldownFrames: nextCooldown,
+    swap: {
+      ...player.swap,
+    },
   };
+}
+
+/** 換位第 3 幀紀錄點移動與次數消耗結果（純函式）。 */
+export interface MarkerSwapExchangeResult {
+  readonly markers: readonly MarkerPoint[];
+  /** 是否在場上找到對應 ID 並完成交換更新。 */
+  readonly exchanged: boolean;
+  /** 交換後是否因 usesLeft 歸零而銷毀該紀錄點。 */
+  readonly destroyed: boolean;
+  /** 交換後保留於新位置的紀錄點（已銷毀或未找到時為 null）。 */
+  readonly updatedMarker: MarkerPoint | null;
+}
+
+/**
+ * 換位第 3 幀成功交換時更新目標紀錄點（純函式，對應 GDD 第 8、10.5 節）：
+ * - 將目標紀錄點移至玩家原位（originFootX, originFootY），且 usesLeft -= 1；
+ * - 若 usesLeft 歸零則立即銷毀（從清單中移除）；
+ * - 若仍 > 0 則保留原 id、placedFrame 與 FIFO 順序。
+ * - Hazard 僅禁止「放置」紀錄點，換位把紀錄點移至 Hazard 上為允許行為。
+ */
+export function applyMarkerSwapExchange(
+  markers: readonly MarkerPoint[],
+  targetMarkerId: number,
+  originFootX: number,
+  originFootY: number,
+): MarkerSwapExchangeResult {
+  const safeId = assertSafeInteger(targetMarkerId, 'targetMarkerId');
+  const safeX = assertSafeInteger(originFootX, 'originFootX');
+  const safeY = assertSafeInteger(originFootY, 'originFootY');
+
+  const nextMarkers: MarkerPoint[] = [];
+  let exchanged = false;
+  let destroyed = false;
+  let updatedMarker: MarkerPoint | null = null;
+
+  for (let i = 0; i < markers.length; i++) {
+    const m = markers[i];
+    if (m.id !== safeId) {
+      nextMarkers.push({
+        id: m.id,
+        x: m.x,
+        y: m.y,
+        usesLeft: m.usesLeft,
+        placedFrame: m.placedFrame,
+      });
+      continue;
+    }
+
+    exchanged = true;
+    const nextUsesLeft = assertSafeInteger(m.usesLeft - 1, 'marker.usesLeft');
+    if (nextUsesLeft <= 0) {
+      destroyed = true;
+    } else {
+      updatedMarker = createMarkerPoint(m.id, safeX, safeY, nextUsesLeft, m.placedFrame);
+      nextMarkers.push(updatedMarker);
+    }
+  }
+
+  return {
+    markers: nextMarkers,
+    exchanged,
+    destroyed,
+    updatedMarker,
+  };
+}
+
+/** 依 ID 查詢紀錄點（找不到時回傳 null，純讀取不修改陣列）。 */
+export function findMarkerById(
+  markers: readonly MarkerPoint[],
+  markerId: number,
+): MarkerPoint | null {
+  const safeId = assertSafeInteger(markerId, 'markerId');
+  for (let i = 0; i < markers.length; i++) {
+    if (markers[i].id === safeId) {
+      return markers[i];
+    }
+  }
+  return null;
 }
 
 /** 輔助計算：由紀錄點腳下中心位置推回玩家碰撞盒左上角座標（供換位與渲染對齊）。 */

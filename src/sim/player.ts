@@ -4,6 +4,7 @@
 
 import {
   consumeInputBuffer,
+  createEmptyInputBuffer,
   hasBufferedAction,
   type InputBufferState,
 } from './buffer';
@@ -34,6 +35,7 @@ import {
   canCancelPlaceMarkerRecovery,
   cloneMarkers,
   getPlaceMarkerDurations,
+  INITIAL_MARKER_ID,
   tryPlaceMarker,
   type MarkerPoint,
 } from './marker';
@@ -44,6 +46,11 @@ import {
   resolveMeleePhase,
   startMeleeAttack,
 } from './melee';
+import {
+  finishSwapTeleport,
+  getSwapConfigParams,
+  tryStartSwap,
+} from './swap';
 import type { Facing, PlayerState, PlayerStateKind } from './state';
 import type { HazardZone, WorldData } from './world';
 
@@ -55,6 +62,8 @@ export interface PlayerFrameMoveFlags {
   readonly justWallJumped: boolean;
   /** 本幀是否於狀態機階段剛自然結束衝刺（當幀保留截斷後水平速度與 vy = 0，次幀恢復重力）。 */
   readonly justEndedDash: boolean;
+  /** 本幀是否於狀態機階段剛完成 4F 換位（第 5 幀原樣還原完整速度向量與維持朝向不變，次幀恢復加減速與重力）。 */
+  readonly justEndedSwap: boolean;
 }
 
 /** 預設空移動旗標。 */
@@ -62,6 +71,7 @@ export const NO_PLAYER_FRAME_MOVE_FLAGS: PlayerFrameMoveFlags = {
   justJumped: false,
   justWallJumped: false,
   justEndedDash: false,
+  justEndedSwap: false,
 };
 
 /** 階段 3（玩家狀態機）回傳結果。 */
@@ -219,6 +229,9 @@ function clonePlayer(player: PlayerState): PlayerState {
       ...player.dash,
     },
     activeHitboxes: [...player.activeHitboxes],
+    swap: {
+      ...player.swap,
+    },
   };
 }
 
@@ -265,7 +278,60 @@ export function stepPlayerStateMachine(
   let currentBuffer: InputBufferState = { ...inputBuffer };
   let currentNextAttackId = safeNextAttackId;
   let justEndedDash = false;
+  let justEndedSwap = false;
   const events: SimEvent[] = [];
+
+  // 0. Swap（4F 換位傳送，GDD 第 2.1、2.2、10.4、10.5 節）
+  if (currentPlayer.state === 'Swap') {
+    const { teleportFrames } = getSwapConfigParams(config);
+    if (currentPlayer.stateFrame < teleportFrames) {
+      // 4F 傳送期間不可取消，輸入緩衝照常留存但不消耗
+      return {
+        player: currentPlayer,
+        inputBuffer: currentBuffer,
+        nextAttackInstanceId: currentNextAttackId,
+        markers: currentMarkers,
+        nextMarkerId: currentNextMarkerId,
+        events,
+        flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+      };
+    }
+
+    // 第 5 幀傳送結束：依待處理致命傷／待處理受擊／正常落點還原速度進行轉換
+    const finished = finishSwapTeleport(currentPlayer, currentMarkers, frame, config);
+    currentPlayer = finished.player;
+    currentMarkers = cloneMarkers(finished.markers);
+    for (let i = 0; i < finished.events.length; i++) {
+      events.push(finished.events[i]);
+    }
+
+    if (finished.fatalCleared) {
+      return {
+        player: currentPlayer,
+        inputBuffer: createEmptyInputBuffer(),
+        nextAttackInstanceId: currentNextAttackId,
+        markers: currentMarkers,
+        nextMarkerId: INITIAL_MARKER_ID,
+        events,
+        flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+      };
+    }
+
+    // 若傳送中非致命受擊，第 5 幀起進入 HurtStun 鎖定全部動作（不消耗緩衝）
+    if (currentPlayer.state === 'HurtStun') {
+      return {
+        player: currentPlayer,
+        inputBuffer: currentBuffer,
+        nextAttackInstanceId: currentNextAttackId,
+        markers: currentMarkers,
+        nextMarkerId: currentNextMarkerId,
+        events,
+        flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+      };
+    }
+
+    justEndedSwap = finished.justEndedSwap;
+  }
 
   // 1. HurtStun（受擊硬直）
   if (currentPlayer.state === 'HurtStun') {
@@ -516,8 +582,36 @@ export function stepPlayerStateMachine(
     };
   }
 
-  // 4. Idle／Run／Air 狀態消費單格輸入緩衝與獨立按鍵動作
-  // 4a. 衝刺緩衝（同鍵雙模：無敵衝刺／一般衝刺）
+  // 4. Idle／Run／Air 狀態消費單格輸入緩衝與獨立按鍵動作（同幀優先序：換位 > 衝刺 > 跳 > 平 A）
+  // 4a. 換位緩衝（4F 換位核心：方向選點、8F 間隔、凍結速度與暫停重力，GDD 第 2.2、10.5 節）
+  if (hasBufferedAction(currentBuffer, 'swap')) {
+    const swapped = tryStartSwap(
+      currentPlayer,
+      currentMarkers,
+      input.moveX,
+      input.moveY,
+      frame,
+      config,
+      'swap',
+    );
+    if (swapped !== null) {
+      const consumed = consumeInputBuffer(currentBuffer, 'swap');
+      if (swapped.event !== null) {
+        events.push(swapped.event);
+      }
+      return {
+        player: swapped.player,
+        inputBuffer: consumed.buffer,
+        nextAttackInstanceId: currentNextAttackId,
+        markers: currentMarkers,
+        nextMarkerId: currentNextMarkerId,
+        events,
+        flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+      };
+    }
+  }
+
+  // 4b. 衝刺緩衝（同鍵雙模：無敵衝刺／一般衝刺）
   if (hasBufferedAction(currentBuffer, 'dash')) {
     const dashed = tryStartDash(
       currentPlayer,
@@ -577,6 +671,7 @@ export function stepPlayerStateMachine(
           justJumped: true,
           justWallJumped: false,
           justEndedDash,
+          justEndedSwap: false,
         },
       };
     }
@@ -623,6 +718,7 @@ export function stepPlayerStateMachine(
           justJumped: true,
           justWallJumped: true,
           justEndedDash: false,
+          justEndedSwap: false,
         },
       };
     }
@@ -685,6 +781,7 @@ export function stepPlayerStateMachine(
           justJumped: false,
           justWallJumped: false,
           justEndedDash,
+          justEndedSwap: false,
         },
       };
     }
@@ -701,6 +798,7 @@ export function stepPlayerStateMachine(
       justJumped: false,
       justWallJumped: false,
       justEndedDash,
+      justEndedSwap,
     },
   };
 }
@@ -984,24 +1082,25 @@ export function stepPlayerMoveAndCollide(
 
   const effectiveMoveX = getEffectiveMoveX(player, input.moveX);
 
-  // 朝向更新：蹬牆跳當幀維持離牆方向；其餘情況有有效水平輸入才更新朝向
-  const nextFacing: Facing = flags.justWallJumped
-    ? player.facing
-    : effectiveMoveX !== 0
-      ? effectiveMoveX
-      : player.facing;
+  // 朝向更新：蹬牆跳與換位完成當幀維持原朝向不變；其餘情況有有效水平輸入才更新朝向
+  const nextFacing: Facing =
+    flags.justWallJumped || flags.justEndedSwap
+      ? player.facing
+      : effectiveMoveX !== 0
+        ? effectiveMoveX
+        : player.facing;
 
-  // 水平速度更新：蹬牆跳當幀保留精確離牆初速；衝刺結束當幀保留截斷後水平速度（±endSpeedCap）
+  // 水平速度更新：蹬牆跳、衝刺結束與換位完成當幀保留精確速度（不套用當幀加減速）
   let nextVx =
-    flags.justWallJumped || flags.justEndedDash
+    flags.justWallJumped || flags.justEndedDash || flags.justEndedSwap
       ? assertSafeInteger(player.vx, 'player.vx')
       : updateHorizontalVelocity(player.vx, effectiveMoveX, player.onGround, moveConfig);
 
-  // 垂直速度更新：起跳當幀保留起跳初速；衝刺結束當幀保留 vy = 0（次幀恢復重力）；其餘空中幀套用重力與截斷
+  // 垂直速度更新：起跳、衝刺結束與換位完成當幀保留精確垂直速度（次幀恢復重力）；其餘空中幀套用重力與截斷
   let nextVy = assertSafeInteger(player.vy, 'player.vy');
   let nextJumpCutApplied = player.jumpCutApplied;
 
-  if (!flags.justJumped && !flags.justEndedDash && !player.onGround) {
+  if (!flags.justJumped && !flags.justEndedDash && !flags.justEndedSwap && !player.onGround) {
     nextVy = minInt(
       moveConfig.maxFallSpeed,
       assertSafeInteger(nextVy + moveConfig.gravity, 'vy'),
@@ -1053,7 +1152,7 @@ export function stepPlayerMoveAndCollide(
     nextWallJumpLockFrames = 0;
     nextWallJumpLockDir = 0;
     nextAirUses = maxAirNormalDashUses;
-  } else if (wasOnGround && !flags.justJumped) {
+  } else if (wasOnGround && !flags.justJumped && !flags.justEndedSwap) {
     // 非起跳離地（走下平台邊緣）：賦予完整土狼時間（GDD 第 10.6 節）
     nextCoyoteFrames = assertSafeInteger(
       config.input.coyoteFrames,
@@ -1138,7 +1237,7 @@ export function tickPlayerMoveTimers(
   let nextCoyoteFrames = player.coyoteFrames;
   if (player.onGround) {
     nextCoyoteFrames = 0;
-  } else if (!(wasOnGround && !flags.justJumped)) {
+  } else if (!(wasOnGround && !flags.justJumped && !flags.justEndedSwap)) {
     nextCoyoteFrames = player.coyoteFrames > 0 ? player.coyoteFrames - 1 : 0;
   }
 

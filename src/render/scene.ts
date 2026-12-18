@@ -1,6 +1,7 @@
 // src/render/scene.ts｜渲染場景組裝：整合 Canvas、WorldData 與 SimState 的完整繪製流程。
-// 補齊 T-08／T-09 視覺顯示：平 A 作用中判定框、無敵衝刺與一般衝刺顏色區分、無敵衝刺就緒狀態顏色指示，
-// 以及場上全部換位紀錄點位置與剩餘次數（usesLeft）（GDD 第 3、6 #07、8、9.2 節）。
+// 補齊 T-08／T-09／T-10 視覺顯示：平 A 作用中判定框、無敵衝刺與一般衝刺顏色區分、無敵衝刺就緒狀態顏色指示、
+// 場上全部換位紀錄點位置與剩餘次數（usesLeft），以及 4F 換位第 1–2 幀原位／第 3–4 幀目標點與連線色塊提示
+// （GDD 第 2.2、3、6 #07、8、9.2 節）。
 // 渲染層只讀取狀態，絕不回寫任何欄位。
 
 import { isIDashReady } from '../sim/dash';
@@ -43,6 +44,21 @@ export const MARKER_VISUAL_COLORS = {
   anchorFill: '#4a148c',
   /** 紀錄點剩餘次數（usesLeft）文字色 */
   labelColor: '#4a148c',
+} as const;
+
+/** T-10 4F 換位傳送視覺色票（明確區分第 1–2 幀原位與第 3–4 幀目標點，GDD 第 2.2、9.4 節）。 */
+export const SWAP_VISUAL_COLORS = {
+  /** 第 1–2 幀（受擊框位於原位）：洋紅紫主體色塊與深紫外框 */
+  originPhaseFill: '#e040fb',
+  originPhaseOutline: '#6a1b9a',
+  /** 第 3–4 幀（受擊框位於目標點）：電光紫藍主體色塊與深藍紫外框 */
+  targetPhaseFill: '#7c4dff',
+  targetPhaseOutline: '#311b92',
+  /** 原位與目標點之間的換位連線色 */
+  linkStroke: '#8e24aa',
+  /** 另一端位置（第 1–2 幀的目標點預覽／第 3–4 幀的原位殘影）幽靈框 */
+  ghostFill: 'rgba(171, 71, 188, 0.25)',
+  ghostOutline: '#8e24aa',
 } as const;
 
 /** T-08 視覺區分色票（白盒純色塊，GDD 第 3 節、brief.md 第 2 節）。 */
@@ -92,6 +108,21 @@ export function resolvePlayerVisualStyle(state: SimState): PlayerVisualStyle {
     return {
       fillStyle: COMBAT_VISUAL_COLORS.normalDashFill,
       strokeStyle: COMBAT_VISUAL_COLORS.normalDashOutline,
+      showIDashReadyRing: false,
+    };
+  }
+
+  if (playerState === 'Swap') {
+    if (state.player.swap.movedToTarget) {
+      return {
+        fillStyle: SWAP_VISUAL_COLORS.targetPhaseFill,
+        strokeStyle: SWAP_VISUAL_COLORS.targetPhaseOutline,
+        showIDashReadyRing: false,
+      };
+    }
+    return {
+      fillStyle: SWAP_VISUAL_COLORS.originPhaseFill,
+      strokeStyle: SWAP_VISUAL_COLORS.originPhaseOutline,
       showIDashReadyRing: false,
     };
   }
@@ -263,11 +294,145 @@ function drawMarkers(
   }
 }
 
+/** 4F 換位傳送於畫布上的唯讀渲染描述（區分第 1–2 幀原位與第 3–4 幀目標點，並提供連線與幽靈框）。 */
+export interface SwapRenderDescriptor {
+  /** 'origin' 代表第 1–2 幀（受擊框在原位）；'target' 代表第 3–4 幀（受擊框在目標點）。 */
+  readonly phase: 'origin' | 'target';
+  readonly originRect: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+  readonly targetRect: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+  /** 當前未載有本體的另一端幽靈框（第 1–2 幀為目標點預覽；第 3–4 幀為原位殘影）。 */
+  readonly ghostRect: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+  readonly lineStartX: number;
+  readonly lineStartY: number;
+  readonly lineEndX: number;
+  readonly lineEndY: number;
+}
+
 /**
- * 繪製 T-08／T-09 戰鬥與紀錄點視覺疊層（純讀取 state 與 world，絕不回寫）：
+ * 依當前 SimState 與 WorldData 推導 4F 換位傳送視覺描述（純函式，唯讀不回寫；非 Swap 狀態回傳 null）。
+ */
+export function buildSwapRenderDescriptor(
+  state: SimState,
+  world: WorldData,
+  canvasWidth: number,
+  canvasHeight: number,
+): SwapRenderDescriptor | null {
+  if (state.player.state !== 'Swap') {
+    return null;
+  }
+
+  const room = world.bounds;
+  const { scaleX, scaleY } = computeRoomPixelScale(
+    room.width,
+    room.height,
+    canvasWidth,
+    canvasHeight,
+  );
+
+  const originRect = scaleAabbToCanvasRect(
+    {
+      x: state.player.swap.originX,
+      y: state.player.swap.originY,
+      width: state.player.width,
+      height: state.player.height,
+    },
+    scaleX,
+    scaleY,
+  );
+
+  // 第 3–4 幀使用推擠後實際落點座標（player.x, player.y），第 1–2 幀使用預定目標點座標
+  const targetBox: Aabb = state.player.swap.movedToTarget
+    ? {
+        x: state.player.x,
+        y: state.player.y,
+        width: state.player.width,
+        height: state.player.height,
+      }
+    : {
+        x: state.player.swap.targetX,
+        y: state.player.swap.targetY,
+        width: state.player.width,
+        height: state.player.height,
+      };
+  const targetRect = scaleAabbToCanvasRect(targetBox, scaleX, scaleY);
+
+  const phase: 'origin' | 'target' = state.player.swap.movedToTarget ? 'target' : 'origin';
+  const ghostRect = phase === 'origin' ? targetRect : originRect;
+
+  return {
+    phase,
+    originRect,
+    targetRect,
+    ghostRect,
+    lineStartX: originRect.x + divFloor(originRect.width, 2),
+    lineStartY: originRect.y + divFloor(originRect.height, 2),
+    lineEndX: targetRect.x + divFloor(targetRect.width, 2),
+    lineEndY: targetRect.y + divFloor(targetRect.height, 2),
+  };
+}
+
+/** 繪製 4F 換位連線與另一端幽靈位置提示（純讀取 state.player.swap，絕不回寫）。 */
+function drawSwapOverlay(
+  ctx: CanvasRenderingContext2D,
+  state: SimState,
+  world: WorldData,
+  canvasWidth: number,
+  canvasHeight: number,
+): void {
+  const desc = buildSwapRenderDescriptor(state, world, canvasWidth, canvasHeight);
+  if (desc === null) {
+    return;
+  }
+
+  // 繪製原位 ↔ 目標點連線
+  if (
+    typeof ctx.beginPath === 'function' &&
+    typeof ctx.moveTo === 'function' &&
+    typeof ctx.lineTo === 'function' &&
+    typeof ctx.stroke === 'function'
+  ) {
+    ctx.lineWidth = OUTLINE_LINE_WIDTH;
+    ctx.strokeStyle = SWAP_VISUAL_COLORS.linkStroke;
+    ctx.beginPath();
+    ctx.moveTo(desc.lineStartX, desc.lineStartY);
+    ctx.lineTo(desc.lineEndX, desc.lineEndY);
+    ctx.stroke();
+  }
+
+  // 繪製另一端幽靈色塊提示（第 1–2 幀預覽目標點；第 3–4 幀殘留原位框）
+  ctx.lineWidth = OUTLINE_LINE_WIDTH;
+  ctx.fillStyle = SWAP_VISUAL_COLORS.ghostFill;
+  ctx.strokeStyle = SWAP_VISUAL_COLORS.ghostOutline;
+  ctx.fillRect(desc.ghostRect.x, desc.ghostRect.y, desc.ghostRect.width, desc.ghostRect.height);
+  ctx.strokeRect(
+    desc.ghostRect.x,
+    desc.ghostRect.y,
+    desc.ghostRect.width,
+    desc.ghostRect.height,
+  );
+}
+
+/**
+ * 繪製 T-08／T-09／T-10 戰鬥、紀錄點與換位視覺疊層（純讀取 state 與 world，絕不回寫）：
  * 1. 繪製場上所有紀錄點位置與各自的剩餘次數（state.markers）；
- * 2. 依無敵衝刺／一般衝刺／就緒狀態重繪玩家色塊與就緒外框；
- * 3. 繪製全部作用中的平 A 判定框（state.player.activeHitboxes）。
+ * 2. 若為 4F 換位狀態，繪製原位 ↔ 目標點連線與另一端幽靈提示框；
+ * 3. 依無敵衝刺／一般衝刺／換位階段／就緒狀態重繪玩家色塊與就緒外框；
+ * 4. 繪製全部作用中的平 A 判定框（state.player.activeHitboxes）。
  */
 function drawCombatVisuals(
   ctx: CanvasRenderingContext2D,
@@ -278,6 +443,9 @@ function drawCombatVisuals(
 ): void {
   // 1. 場上紀錄點與剩餘次數顯示
   drawMarkers(ctx, state, world, canvasWidth, canvasHeight);
+
+  // 2. 4F 換位傳送連線與另一端幽靈位置提示（唯讀讀取 state.player.swap）
+  drawSwapOverlay(ctx, state, world, canvasWidth, canvasHeight);
 
   const room = world.bounds;
   const { scaleX, scaleY } = computeRoomPixelScale(

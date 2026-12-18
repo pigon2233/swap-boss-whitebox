@@ -244,6 +244,23 @@ export function hashSimState(state: SimState): string {
     'state.player.placeMarkerCooldownFrames',
   );
 
+  // 8. 玩家 4F 換位傳送與間隔子狀態（T-10）
+  writer.writeInt(p.swap.intervalFrames, 'state.player.swap.intervalFrames');
+  writer.writeInt(p.swap.targetMarkerId, 'state.player.swap.targetMarkerId');
+  writer.writeInt(p.swap.originX, 'state.player.swap.originX');
+  writer.writeInt(p.swap.originY, 'state.player.swap.originY');
+  writer.writeInt(p.swap.originFootX, 'state.player.swap.originFootX');
+  writer.writeInt(p.swap.originFootY, 'state.player.swap.originFootY');
+  writer.writeInt(p.swap.targetX, 'state.player.swap.targetX');
+  writer.writeInt(p.swap.targetY, 'state.player.swap.targetY');
+  writer.writeInt(p.swap.savedVx, 'state.player.swap.savedVx');
+  writer.writeInt(p.swap.savedVy, 'state.player.swap.savedVy');
+  writer.writeBool(p.swap.movedToTarget);
+  writer.writeBool(p.swap.hazardHitApplied);
+  writer.writeBool(p.swap.pendingHit);
+  writer.writeBool(p.swap.pendingHitFatal);
+  writer.writeInt(p.swap.pendingKnockbackDir, 'state.player.swap.pendingKnockbackDir');
+
   return writer.digestHex();
 }
 

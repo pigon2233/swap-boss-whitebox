@@ -76,14 +76,7 @@
 
 [x] 完成
 
-### T-10　4F 換位核心：選點、交換、推擠與取消
-- 指派：agy（Antigravity 主力）
-- 輸入檔案：`src/sim/swap.ts`、`src/sim/marker.ts`、`src/sim/player.ts`、`src/sim/step.ts`、`src/sim/state.ts`、`src/render/scene.ts`、`tests/swap-core.test.ts`、`tests/golden/`、`src/sim/hash.ts`、`tests/replay.test.ts`、`logs/T-10.md`
-- 總指揮追加（2026-12-18）：若新增 `SimState`／`PlayerState` 欄位，必須同步加入 `src/sim/hash.ts` 的 `hashSimState` 與 `tests/replay.test.ts` 的全欄位雜湊涵蓋測試；若刻意的結構變更影響黃金重播，必要時才執行 `npm run golden:update`，並在 `logs/<id>.md` 寫明原因與差異。
-- 做什麼：從 Idle、Run、Air 發動換位的核心流程，依第 2.2、10.5 節：方向選點（夾角 ≤ 45° 的整數判定、取最近、同距取較新、無方向或無候選取最新）；玩家移到目標點；紀錄點在第 3 幀移到玩家原位；4F 傳送第 1–2 幀受擊框在原位、第 3–4 幀在目標點；第 3 幀依固定順序 N → S → E → W → NE → NW → SE → SW、d = 1..16 推擠；推擠失敗取消的結果；期間暫停重力、凍結速度，第 5 幀還原並依著地進入 Air 或 Idle/Run；保留完整速度、朝向不變；成功換位 usesLeft − 1，歸零銷毀；兩次成功換位間隔至少 8F；傳送中受擊與 Hazard 落點依傳送中受擊規則，第 5 幀起套用硬直與擊退；傳送中 HP 歸零跑完 4F 後進 Dead。本卡不做從其他狀態取消進入換位，留 T-11。
-- 驗收方式：`npx vitest run` 通過，涵蓋：方向選點各情況、第 3 幀紀錄點才移動、推擠順序與 16px 上限、取消後位置／狀態／速度／不消耗次數／不計 8F、usesLeft 歸零銷毀、8F 間隔、注入 Hazard 落點於第 3 幀後受傷並延後硬直、傳送中致命傷第 5 幀進 Dead；黃金測試全綠或附重新產生理由。
-- 依賴：T-09
-- 狀態：[ ] 待做
+1[x] 完成
 
 ### T-11　換位與其他狀態的取消、緩衝互動
 - 指派：agy（Antigravity 主力）
