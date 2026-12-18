@@ -208,7 +208,15 @@ export function buildActiveMeleeHitboxes(
   ];
 }
 
-/** 清除玩家的平 A 子狀態與作用中判定框（供退出平 A、衝刺取消或受擊中斷使用）。 */
+/**
+ * 判斷指定平 A 階段是否允許被換位取消（GDD 第 2.1、2.2 節）：
+ * 僅後搖（recovery）階段可被換位取消；起手（startup）與判定中（active）不可取消。
+ */
+export function canCancelMeleeWithSwap(phase: MeleePhase): boolean {
+  return phase === 'recovery';
+}
+
+/** 清除玩家的平 A 子狀態與作用中判定框（供退出平 A、換位／衝刺取消或受擊中斷使用）。 */
 export function clearPlayerMeleeState(player: PlayerState): PlayerState {
   return {
     ...player,

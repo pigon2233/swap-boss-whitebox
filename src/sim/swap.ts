@@ -11,7 +11,7 @@ import {
   hasAttackInstanceHitPlayer,
   type DamageSource,
 } from './damage';
-import { assertSafeInteger, divFloor, maxInt, mulInt } from './fixed';
+import { absInt, assertSafeInteger, divFloor, maxInt, mulInt, signInt } from './fixed';
 import type { AxisValue } from './input';
 import { transitionPlayerState, type SimEvent } from './log';
 import {
@@ -133,6 +133,26 @@ function clonePlayerForSwap(player: PlayerState): PlayerState {
       ...player.swap,
     },
   };
+}
+
+/**
+ * 依 GDD 第 10.3 節規則還原地面水平速度：
+ * 若著地時 |vx| > maxRunSpeed（例如衝刺被換位取消後落於地面），截斷為 maxRunSpeed 並維持同向；
+ * 其餘情況原樣還原。
+ */
+function clampGroundRestoredVx(vx: number, config: TunablesConfig): number {
+  const safeVx = assertSafeInteger(vx, 'swap.restoredVx');
+  const maxRunSpeed = assertSafeInteger(
+    config.player.move.maxRunSpeed,
+    'config.player.move.maxRunSpeed',
+  );
+  if (maxRunSpeed < 0) {
+    throw new Error(`config.player.move.maxRunSpeed 不可為負數，實際值：${maxRunSpeed}`);
+  }
+  if (absInt(safeVx) <= maxRunSpeed) {
+    return safeVx;
+  }
+  return mulInt(signInt(safeVx), maxRunSpeed);
 }
 
 /** 驗證並讀取所有換位設定參數（零寫死遊戲數值）。 */
@@ -703,9 +723,11 @@ export function stepSwapMoveAndPush(
   }
 
   // 正常推擠失敗取消：還原凍結速度與著地狀態、朝向不變、不計 8F 間隔
-  const restoredVx = playerAtOrigin.swap.savedVx;
+  // 若原位著地且水平超速（例如衝刺取消後推擠失敗回地面），依 GDD 第 10.3 節截斷至最大跑速
+  const rawRestoredVx = playerAtOrigin.swap.savedVx;
   const restoredVy = playerAtOrigin.swap.savedVy;
   const grounded = originContacts.onGround && restoredVy >= 0;
+  const restoredVx = grounded ? clampGroundRestoredVx(rawRestoredVx, config) : rawRestoredVx;
   const nextState: PlayerStateKind = !grounded
     ? 'Air'
     : restoredVx !== 0
@@ -792,10 +814,13 @@ export function finishSwapTeleport(
     };
   }
 
-  // 3. 正常完成傳送：還原完整速度向量、朝向不變、依落點是否著地進入 Idle／Run 或 Air
-  const restoredVx = player.swap.savedVx;
+  // 3. 正常完成傳送：還原速度向量、朝向不變、依落點是否著地進入 Idle／Run 或 Air
+  // 依 GDD 第 10.3 節：地面若 |vx| > maxRunSpeed 則截斷為 maxRunSpeed 並維持同向；
+  // 空中維持完整衝刺速度，由次幀起以 airDecel 逐幀向 0 衰減至 <= maxRunSpeed。
+  const rawRestoredVx = player.swap.savedVx;
   const restoredVy = player.swap.savedVy;
   const grounded = player.onGround && restoredVy >= 0;
+  const restoredVx = grounded ? clampGroundRestoredVx(rawRestoredVx, config) : rawRestoredVx;
   const maxAirNormalDashUses = assertSafeInteger(
     config.dash.normalDash.airUses,
     'config.dash.normalDash.airUses',

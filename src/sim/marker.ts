@@ -372,8 +372,8 @@ export function tryPlaceMarker(
 }
 
 /**
- * 判斷目前是否處於放置後搖可取消區間（GDD 第 2.1、10.6 節）：
- * - 僅於 PlaceMarker 狀態且已過啟動幀（stateFrame >= placeStartupFrames）時可被衝刺取消。
+ * 判斷目前是否處於放置後搖可取消區間（GDD 第 2.1、2.2、10.6 節）：
+ * - 僅於 PlaceMarker 狀態且已過啟動幀（stateFrame >= placeStartupFrames）時可被換位或衝刺取消。
  */
 export function canCancelPlaceMarkerRecovery(
   player: PlayerState,

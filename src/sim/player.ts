@@ -11,8 +11,9 @@ import {
 import { moveAndCollideAabb } from './collision';
 import type { TunablesConfig } from './config';
 import {
+  cancelDashForSwap,
   finishDash,
-  getDashActiveSpeed,
+  getDashPhaseVelocityX,
   getDashTotalFrames,
   isDashState,
   tryStartDash,
@@ -41,12 +42,14 @@ import {
 } from './marker';
 import {
   buildActiveMeleeHitboxes,
+  canCancelMeleeWithSwap,
   clearPlayerMeleeState,
   getMeleeTotalFrames,
   resolveMeleePhase,
   startMeleeAttack,
 } from './melee';
 import {
+  canStartSwap,
   finishSwapTeleport,
   getSwapConfigParams,
   tryStartSwap,
@@ -238,11 +241,12 @@ function clonePlayer(player: PlayerState): PlayerState {
 /**
  * 階段 3「狀態機」：
  * - Dead：鎖定全部動作，不消耗輸入緩衝。
- * - HurtStun：硬直幀數未滿前鎖定全部動作（不消耗緩衝）；滿 config.damage.hurtStunFrames 時退出硬直並於同幀恢復可操作（可消費尚未過期的緩衝）。
- * - IDash／NormalDash：依啟動／持續／後搖階段推進；IDash 進入 active 階段時給予獨立無敵幀；滿總幀數時截斷速度、起算冷卻並恢復可操作。
- * - MeleeAttack：依起手／判定中／後搖階段推進；後搖期間可被衝刺取消，或預約接續下一段連段；滿總幀數時接續下一段或退出重置連段。
- * - PlaceMarker：按下當幀已生成紀錄點，之後進行 15F 後搖；後搖期間可被衝刺取消（換位取消留 T-11 接上）；滿後搖幀數時退出並允許同幀消費緩衝。
- * - Idle／Run／Air：依緩衝消費衝刺、跳躍（地面跳／土狼跳／蹬牆跳）、平 A，以及獨立按鍵於地面非 Hazard 區放置紀錄點。
+ * - Swap：4F 傳送期間不可取消自己（輸入照常進緩衝）；第 5 幀依待處理致命傷／待處理受擊／正常落點還原速度（地面超速截斷）進行轉換。
+ * - HurtStun：硬直幀數未滿前鎖定全部動作（不消耗緩衝）；滿 config.damage.hurtStunFrames 時若緩衝含有效換位且滿足條件則直接發動換位，否則轉回 Idle／Run／Air 並允許同幀消費其他緩衝。
+ * - IDash／NormalDash：依啟動／持續／後搖階段推進；期間可被換位取消（起算冷卻、保留衝刺速度與獨立無敵幀）；滿總幀數時截斷速度、起算冷卻並恢復可操作。
+ * - MeleeAttack：依起手／判定中／後搖階段推進；起手／判定中不可被換位取消（只進 6F 緩衝）；後搖期間可被換位取消、衝刺取消或預約接續下一段連段；滿總幀數時接續下一段或退出重置連段。
+ * - PlaceMarker：按下當幀已生成紀錄點，之後進行 15F 後搖；後搖期間可被換位或衝刺取消；滿後搖幀數時退出並允許同幀消費緩衝。
+ * - Idle／Run／Air：依緩衝消費換位、衝刺、跳躍（地面跳／土狼跳／蹬牆跳）、平 A，以及獨立按鍵於地面非 Hazard 區放置紀錄點。
  * 純函式，不修改傳入物件。
  */
 export function stepPlayerStateMachine(
@@ -357,7 +361,36 @@ export function stepPlayerStateMachine(
       };
     }
 
-    // 硬直結束：依著地狀態轉回 Idle／Run／Air，並允許同幀立即消費有效緩衝
+    // 硬直結束那一幀（GDD 第 2.1、2.2、2.3 節）：
+    // 若 6F 緩衝內仍有有效換位請求、有可用目標紀錄點且已過 8F 換位間隔，立刻發動換位；
+    // 否則依一般結束流程轉回 Idle／Run／Air 並允許同幀消費其他有效緩衝。
+    if (hasBufferedAction(currentBuffer, 'swap')) {
+      const swapped = tryStartSwap(
+        currentPlayer,
+        currentMarkers,
+        input.moveX,
+        input.moveY,
+        frame,
+        config,
+        'swap_buffered_after_hurt_stun',
+      );
+      if (swapped !== null) {
+        const consumed = consumeInputBuffer(currentBuffer, 'swap');
+        if (swapped.event !== null) {
+          events.push(swapped.event);
+        }
+        return {
+          player: swapped.player,
+          inputBuffer: consumed.buffer,
+          nextAttackInstanceId: currentNextAttackId,
+          markers: currentMarkers,
+          nextMarkerId: currentNextMarkerId,
+          events,
+          flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+        };
+      }
+    }
+
     const recoveredState = resolveBasicMoveState(currentPlayer);
     const recoverTransition = transitionPlayerState(
       currentPlayer,
@@ -371,11 +404,45 @@ export function stepPlayerStateMachine(
     }
   }
 
-  // 2. IDash／NormalDash（同鍵雙模衝刺，GDD 第 2.1、10.3 節）
+  // 2. IDash／NormalDash（同鍵雙模衝刺，GDD 第 2.1、2.2、10.3 節）
   if (isDashState(currentPlayer.state)) {
     const totalDashFrames = getDashTotalFrames(currentPlayer.state, config);
     if (currentPlayer.stateFrame < totalDashFrames) {
       currentPlayer = updateActiveDashPhase(currentPlayer, config);
+
+      // 衝刺（IDash／NormalDash）任何階段皆可被換位取消：
+      // 立即結束衝刺、冷卻從取消當幀起算、保留當幀衝刺水平速度與獨立無敵幀，進入 Swap。
+      if (
+        hasBufferedAction(currentBuffer, 'swap') &&
+        canStartSwap(currentPlayer, currentMarkers)
+      ) {
+        const cancelledDash = cancelDashForSwap(currentPlayer, inCombat, config);
+        const swapped = tryStartSwap(
+          cancelledDash,
+          currentMarkers,
+          input.moveX,
+          input.moveY,
+          frame,
+          config,
+          'swap_cancel_dash',
+        );
+        if (swapped !== null) {
+          const consumed = consumeInputBuffer(currentBuffer, 'swap');
+          if (swapped.event !== null) {
+            events.push(swapped.event);
+          }
+          return {
+            player: swapped.player,
+            inputBuffer: consumed.buffer,
+            nextAttackInstanceId: currentNextAttackId,
+            markers: currentMarkers,
+            nextMarkerId: currentNextMarkerId,
+            events,
+            flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+          };
+        }
+      }
+
       return {
         player: currentPlayer,
         inputBuffer: currentBuffer,
@@ -405,6 +472,34 @@ export function stepPlayerStateMachine(
     );
 
     if (currentPlayer.stateFrame >= totalMeleeFrames) {
+      // 後搖結束當幀若緩衝內有換位且可發動，依優先序（換位 > 平 A）優先於預約連段
+      if (currentPlayer.melee.comboQueued && hasBufferedAction(currentBuffer, 'swap')) {
+        const swapped = tryStartSwap(
+          currentPlayer,
+          currentMarkers,
+          input.moveX,
+          input.moveY,
+          frame,
+          config,
+          'swap_cancel_melee',
+        );
+        if (swapped !== null) {
+          const consumed = consumeInputBuffer(currentBuffer, 'swap');
+          if (swapped.event !== null) {
+            events.push(swapped.event);
+          }
+          return {
+            player: swapped.player,
+            inputBuffer: consumed.buffer,
+            nextAttackInstanceId: currentNextAttackId,
+            markers: currentMarkers,
+            nextMarkerId: currentNextMarkerId,
+            events,
+            flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+          };
+        }
+      }
+
       // 第 1、2 段後搖結束且已預約連段 → 立即接下一段
       if (currentPlayer.melee.comboQueued && currentPlayer.melee.comboStep < comboLength) {
         const effectiveMoveX = getEffectiveMoveX(currentPlayer, input.moveX);
@@ -455,8 +550,35 @@ export function stepPlayerStateMachine(
         },
       };
 
-      // 僅後搖階段允許衝刺取消或預約接續下一段連段（起手／判定中不可取消，輸入留存於 6F 緩衝）
-      if (nextPhase === 'recovery') {
+      // 僅後搖階段允許換位取消、衝刺取消或預約接續下一段連段（起手／判定中不可取消，輸入留存於 6F 緩衝）
+      if (canCancelMeleeWithSwap(nextPhase)) {
+        if (hasBufferedAction(currentBuffer, 'swap')) {
+          const swapped = tryStartSwap(
+            currentPlayer,
+            currentMarkers,
+            input.moveX,
+            input.moveY,
+            frame,
+            config,
+            'swap_cancel_melee',
+          );
+          if (swapped !== null) {
+            const consumed = consumeInputBuffer(currentBuffer, 'swap');
+            if (swapped.event !== null) {
+              events.push(swapped.event);
+            }
+            return {
+              player: swapped.player,
+              inputBuffer: consumed.buffer,
+              nextAttackInstanceId: currentNextAttackId,
+              markers: currentMarkers,
+              nextMarkerId: currentNextMarkerId,
+              events,
+              flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+            };
+          }
+        }
+
         if (hasBufferedAction(currentBuffer, 'dash')) {
           const dashed = tryStartDash(
             currentPlayer,
@@ -528,33 +650,59 @@ export function stepPlayerStateMachine(
         events.push(exitTransition.event);
       }
     } else {
-      // 後搖期間允許衝刺取消（換位取消留 T-11 接上）；已放置的紀錄點維持保留
-      if (
-        canCancelPlaceMarkerRecovery(currentPlayer, config) &&
-        hasBufferedAction(currentBuffer, 'dash')
-      ) {
-        const dashed = tryStartDash(
-          currentPlayer,
-          inCombat,
-          input.moveX,
-          frame,
-          'dash_cancel_place_marker',
-          config,
-        );
-        if (dashed !== null) {
-          const consumed = consumeInputBuffer(currentBuffer, 'dash');
-          if (dashed.event !== null) {
-            events.push(dashed.event);
+      // 後搖期間允許換位取消或衝刺取消（優先序：換位 > 衝刺）；已放置的紀錄點維持保留
+      if (canCancelPlaceMarkerRecovery(currentPlayer, config)) {
+        if (hasBufferedAction(currentBuffer, 'swap')) {
+          const swapped = tryStartSwap(
+            currentPlayer,
+            currentMarkers,
+            input.moveX,
+            input.moveY,
+            frame,
+            config,
+            'swap_cancel_place_marker',
+          );
+          if (swapped !== null) {
+            const consumed = consumeInputBuffer(currentBuffer, 'swap');
+            if (swapped.event !== null) {
+              events.push(swapped.event);
+            }
+            return {
+              player: swapped.player,
+              inputBuffer: consumed.buffer,
+              nextAttackInstanceId: currentNextAttackId,
+              markers: currentMarkers,
+              nextMarkerId: currentNextMarkerId,
+              events,
+              flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+            };
           }
-          return {
-            player: dashed.player,
-            inputBuffer: consumed.buffer,
-            nextAttackInstanceId: currentNextAttackId,
-            markers: currentMarkers,
-            nextMarkerId: currentNextMarkerId,
-            events,
-            flags: NO_PLAYER_FRAME_MOVE_FLAGS,
-          };
+        }
+
+        if (hasBufferedAction(currentBuffer, 'dash')) {
+          const dashed = tryStartDash(
+            currentPlayer,
+            inCombat,
+            input.moveX,
+            frame,
+            'dash_cancel_place_marker',
+            config,
+          );
+          if (dashed !== null) {
+            const consumed = consumeInputBuffer(currentBuffer, 'dash');
+            if (dashed.event !== null) {
+              events.push(dashed.event);
+            }
+            return {
+              player: dashed.player,
+              inputBuffer: consumed.buffer,
+              nextAttackInstanceId: currentNextAttackId,
+              markers: currentMarkers,
+              nextMarkerId: currentNextMarkerId,
+              events,
+              flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+            };
+          }
         }
       }
 
@@ -893,11 +1041,7 @@ export function stepPlayerMoveAndCollide(
 
   if (isDashState(player.state)) {
     // 衝刺期間運動（GDD 第 10.3 節）：暫停重力，vy = 0；只有 active 階段以衝刺速度移動，startup／recovery 速度為 0
-    const dashDir: Facing = player.dash.direction !== 0 ? player.dash.direction : player.facing;
-    let nextVx =
-      player.dash.phase === 'active'
-        ? mulInt(dashDir, getDashActiveSpeed(player.state, config))
-        : 0;
+    let nextVx = getDashPhaseVelocityX(player, config);
     const nextVy = 0;
 
     const collision = moveAndCollideAabb(

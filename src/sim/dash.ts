@@ -313,6 +313,45 @@ export function applyDashCooldownOnEnd(
 }
 
 /**
+ * 計算衝刺狀態當前階段的水平速度（純整數定點，對應 GDD 第 10.3 節）：
+ * - 僅於持續（active）階段以固定衝刺速度沿衝刺方向移動；
+ * - 啟動（startup）與後搖（recovery）階段速度為 0。
+ */
+export function getDashPhaseVelocityX(
+  player: PlayerState,
+  config: TunablesConfig,
+): number {
+  if (!isDashState(player.state) || player.dash.phase !== 'active') {
+    return 0;
+  }
+  const dashDir: Facing = player.dash.direction !== 0 ? player.dash.direction : player.facing;
+  return mulInt(dashDir, getDashActiveSpeed(player.state, config));
+}
+
+/**
+ * 衝刺被換位取消時的衝刺狀態收尾（純函式，對應 GDD 第 2.1、2.2、10.3 節）：
+ * - 同步當幀衝刺水平速度（active 階段為衝刺速度，startup／recovery 為 0）且 vy = 0，供換位保存至 savedVx／savedVy；
+ * - 立即清除衝刺階段與方向，並從取消當幀起算對應冷卻（對齊 finishDash 規則：IDash 僅戰鬥中進冷卻，NormalDash 進冷卻）；
+ * - 保留獨立無敵幀計數器（invulnFrames 絕不清零）與原主狀態名（供緊接著的 tryStartSwap 記錄正確的來源狀態日誌）。
+ */
+export function cancelDashForSwap(
+  player: PlayerState,
+  inCombat: boolean,
+  config: TunablesConfig,
+): PlayerState {
+  if (!isDashState(player.state)) {
+    return player;
+  }
+  const cancelVx = getDashPhaseVelocityX(player, config);
+  const withCooldown = applyDashCooldownOnEnd(player, player.state, inCombat, config);
+  return {
+    ...withCooldown,
+    vx: cancelVx,
+    vy: 0,
+  };
+}
+
+/**
  * 衝刺自然結束（stateFrame >= totalFrames，GDD 第 10.3 節）：
  * - 水平速度截斷為最大跑速（config.dash.endSpeedCap）並維持衝刺同向；垂直速度設為 0。
  * - 從本結束當幀起算對應衝刺冷卻（脫戰 IDash 不進冷卻）。
