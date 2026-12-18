@@ -112,7 +112,7 @@
   4. 更新 `tests/render-scene.test.ts` 驗證 1.75× 縮放、格線、地形／玩家正寬高繪製、鏡頭夾限與不回寫狀態，並寫 `logs/T-11C.md`。
 - 驗收方式：`npm run typecheck && npm run test && npm run build` 100% 通過；`src/render/` 零 `Math.random`、零回寫模擬狀態。
 - 依賴：T-11B
-- 狀態：- [ ] 待做
+- 狀態：- [x] 完成
 
 ### T-11D　核心玩法邏輯硬核審查與邊界修正
 - 指派：claude（Claude Code 核心審查／除錯）
