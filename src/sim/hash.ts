@@ -4,7 +4,13 @@
 import { BUFFERED_ACTION_IDS } from './buffer';
 import { canonicalizeConfig } from './config';
 import { assertSafeInteger } from './fixed';
-import { assertSimStateIntegers, PLAYER_STATE_IDS, type SimState } from './state';
+import { MELEE_DIRECTION_IDS, MELEE_PHASE_IDS } from './hitbox';
+import {
+  assertSimStateIntegers,
+  DASH_PHASE_IDS,
+  PLAYER_STATE_IDS,
+  type SimState,
+} from './state';
 
 // FNV-1a 64-bit 標準雜湊常數（演算法結構常數）。
 const FNV_OFFSET_BASIS_64 = 0xcbf29ce484222325n;
@@ -134,8 +140,9 @@ export function hashSimState(state: SimState): string {
   writer.writeInt(buf.ttl, 'state.inputBuffer.ttl');
   writer.writeInt(buf.pressedFrame, 'state.inputBuffer.pressedFrame');
 
-  // 2. 戰鬥狀態與白盒出生點
+  // 2. 戰鬥狀態、攻擊實例計數器與白盒出生點
   writer.writeBool(state.inCombat);
+  writer.writeInt(state.nextAttackInstanceId, 'state.nextAttackInstanceId');
   writer.writeInt(state.spawn.x, 'state.spawn.x');
   writer.writeInt(state.spawn.y, 'state.spawn.y');
 
@@ -168,6 +175,55 @@ export function hashSimState(state: SimState): string {
   writer.writeInt(p.hitAttackInstanceIds.length, 'state.player.hitAttackInstanceIds.length');
   for (let i = 0; i < p.hitAttackInstanceIds.length; i++) {
     writer.writeInt(p.hitAttackInstanceIds[i], `state.player.hitAttackInstanceIds[${i}]`);
+  }
+
+  // 4. 玩家近戰三段平 A 子狀態（T-08）
+  const meleePhaseId = MELEE_PHASE_IDS[p.melee.phase];
+  if (meleePhaseId === undefined) {
+    throw new Error(`未知的平 A 階段：${String(p.melee.phase)}`);
+  }
+  const meleeDirId = MELEE_DIRECTION_IDS[p.melee.direction];
+  if (meleeDirId === undefined) {
+    throw new Error(`未知的平 A 方向：${String(p.melee.direction)}`);
+  }
+  writer.writeInt(meleePhaseId, 'state.player.melee.phase');
+  writer.writeInt(meleeDirId, 'state.player.melee.direction');
+  writer.writeInt(p.melee.comboStep, 'state.player.melee.comboStep');
+  writer.writeInt(p.melee.attackInstanceId, 'state.player.melee.attackInstanceId');
+  writer.writeBool(p.melee.comboQueued);
+  writer.writeBool(p.melee.downBounceApplied);
+  writer.writeInt(p.melee.hitTargetIds.length, 'state.player.melee.hitTargetIds.length');
+  for (let i = 0; i < p.melee.hitTargetIds.length; i++) {
+    writer.writeInt(p.melee.hitTargetIds[i], `state.player.melee.hitTargetIds[${i}]`);
+  }
+
+  // 5. 玩家同鍵雙模衝刺子狀態（T-08）
+  const dashPhaseId = DASH_PHASE_IDS[p.dash.phase];
+  if (dashPhaseId === undefined) {
+    throw new Error(`未知的衝刺階段：${String(p.dash.phase)}`);
+  }
+  writer.writeInt(dashPhaseId, 'state.player.dash.phase');
+  writer.writeInt(p.dash.direction, 'state.player.dash.direction');
+  writer.writeInt(p.dash.iDashCooldownFrames, 'state.player.dash.iDashCooldownFrames');
+  writer.writeInt(p.dash.normalDashCooldownFrames, 'state.player.dash.normalDashCooldownFrames');
+  writer.writeInt(p.dash.airNormalDashUsesLeft, 'state.player.dash.airNormalDashUsesLeft');
+
+  // 6. 玩家作用中攻擊判定框清單（T-08）
+  writer.writeInt(p.activeHitboxes.length, 'state.player.activeHitboxes.length');
+  for (let i = 0; i < p.activeHitboxes.length; i++) {
+    const hb = p.activeHitboxes[i];
+    const hbDirId = MELEE_DIRECTION_IDS[hb.direction];
+    if (hbDirId === undefined) {
+      throw new Error(`未知的作用中判定框方向：${String(hb.direction)}`);
+    }
+    writer.writeInt(hb.box.x, `state.player.activeHitboxes[${i}].box.x`);
+    writer.writeInt(hb.box.y, `state.player.activeHitboxes[${i}].box.y`);
+    writer.writeInt(hb.box.width, `state.player.activeHitboxes[${i}].box.width`);
+    writer.writeInt(hb.box.height, `state.player.activeHitboxes[${i}].box.height`);
+    writer.writeInt(hb.damage, `state.player.activeHitboxes[${i}].damage`);
+    writer.writeInt(hb.attackInstanceId, `state.player.activeHitboxes[${i}].attackInstanceId`);
+    writer.writeInt(hbDirId, `state.player.activeHitboxes[${i}].direction`);
+    writer.writeInt(hb.comboStep, `state.player.activeHitboxes[${i}].comboStep`);
   }
 
   return writer.digestHex();

@@ -72,14 +72,7 @@
 
 [x] 完成
 
-### T-08　三段平 A 與同鍵雙模衝刺
-- 指派：agy（Antigravity 主力）
-- 輸入檔案：`src/sim/melee.ts`、`src/sim/dash.ts`、`src/sim/player.ts`、`src/sim/step.ts`、`src/sim/hitbox.ts`、`src/sim/state.ts`、`src/render/scene.ts`、`config/tunables.json`、`tests/helpers/fake-target.ts`、`tests/melee.test.ts`、`tests/dash.test.ts`、`tests/golden/`、`src/sim/hash.ts`、`tests/replay.test.ts`、`logs/T-08.md`
-- 總指揮追加（2026-12-18）：若新增 `SimState`／`PlayerState` 欄位，必須同步加入 `src/sim/hash.ts` 的 `hashSimState` 與 `tests/replay.test.ts` 的全欄位雜湊涵蓋測試；若刻意的結構變更影響黃金重播，必要時才執行 `npm run golden:update`，並在 `logs/<id>.md` 寫明原因與差異。
-- 做什麼：三段平 A，起手／判定中／後搖分開記錄；橫劈、上劈、下劈輸入方式、空中平 A、連段接續與重置、判定框、傷害 1/1/2；下劈命中回彈並重置空中一般衝刺次數；Hitbox 與 AttackInstanceID；同鍵雙模衝刺依第 2.1、8、10.3 節：戰鬥中無敵衝刺就緒則發動並進冷卻，否則一般衝刺；脫戰永遠無敵衝刺且不進冷卻；衝刺速度模型、結束截斷、冷卻從衝刺結束當幀起算、空中次數；無敵幀獨立計數器；平 A 後搖可被衝刺取消；渲染補上平 A 判定框與兩種衝刺的顏色區分、無敵衝刺就緒顏色。測試以 `tests/helpers/fake-target.ts` 注入假目標。
-- 驗收方式：`npx vitest run` 通過，涵蓋：各階段幀數、三段傷害、連段接續窗口、下劈回彈、雙模選擇條件、冷卻只在戰鬥中倒數且從結束當幀起算、衝刺位移 180px／160px、結束時速度截斷、空中一般衝刺 1 次、無敵幀獨立；黃金測試全綠或附重新產生理由。
-- 依賴：T-06、T-07
-- 狀態：[ ] 待做
+[x] 完成
 
 ### T-09　放置紀錄點與紀錄點管理
 - 指派：agy（Antigravity 主力）

@@ -29,8 +29,11 @@ import {
   verifyReplayHashes,
 } from '../src/sim/replay';
 import { nextRng, type RngState } from '../src/sim/rng';
+import { createAttackHitbox, type AttackHitbox } from '../src/sim/hitbox';
 import {
   createInitialSimState,
+  type PlayerDashState,
+  type PlayerMeleeState,
   type PlayerState,
   type SimState,
   type SpawnPoint,
@@ -343,6 +346,7 @@ const EXPECTED_SIM_STATE_KEYS: ExactKeyMap<SimState> = {
   prevInputMask: true,
   inputBuffer: true,
   inCombat: true,
+  nextAttackInstanceId: true,
   spawn: true,
   player: true,
 };
@@ -361,6 +365,24 @@ const EXPECTED_INPUT_BUFFER_KEYS: ExactKeyMap<InputBufferState> = {
 const EXPECTED_SPAWN_POINT_KEYS: ExactKeyMap<SpawnPoint> = {
   x: true,
   y: true,
+};
+
+const EXPECTED_PLAYER_MELEE_KEYS: ExactKeyMap<PlayerMeleeState> = {
+  phase: true,
+  direction: true,
+  comboStep: true,
+  attackInstanceId: true,
+  comboQueued: true,
+  downBounceApplied: true,
+  hitTargetIds: true,
+};
+
+const EXPECTED_PLAYER_DASH_KEYS: ExactKeyMap<PlayerDashState> = {
+  phase: true,
+  direction: true,
+  iDashCooldownFrames: true,
+  normalDashCooldownFrames: true,
+  airNormalDashUsesLeft: true,
 };
 
 const EXPECTED_PLAYER_STATE_KEYS: ExactKeyMap<PlayerState> = {
@@ -383,6 +405,9 @@ const EXPECTED_PLAYER_STATE_KEYS: ExactKeyMap<PlayerState> = {
   wallJumpLockFrames: true,
   wallJumpLockDir: true,
   hitAttackInstanceIds: true,
+  melee: true,
+  dash: true,
+  activeHitboxes: true,
 };
 
 /** 遞迴收集物件所有葉節點與陣列欄位路徑（供執行期偵測任何漏測或新增欄位）。 */
@@ -434,6 +459,7 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
         pressedFrame: 22,
       },
       inCombat: true,
+      nextAttackInstanceId: 7,
       spawn: {
         x: pxToFixed(180),
         y: pxToFixed(420),
@@ -457,12 +483,42 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
         wallJumpLockFrames: 5,
         wallJumpLockDir: 1,
         hitAttackInstanceIds: [101, 202],
+        melee: {
+          phase: 'active',
+          direction: 'horizontal',
+          comboStep: 2,
+          attackInstanceId: 6,
+          comboQueued: false,
+          downBounceApplied: false,
+          hitTargetIds: [11, 22],
+        },
+        dash: {
+          phase: 'active',
+          direction: 1,
+          iDashCooldownFrames: 90,
+          normalDashCooldownFrames: 10,
+          airNormalDashUsesLeft: 1,
+        },
+        activeHitboxes: [
+          createAttackHitbox(
+            {
+              x: pxToFixed(230),
+              y: pxToFixed(394),
+              width: pxToFixed(68),
+              height: pxToFixed(32),
+            },
+            1,
+            6,
+            'horizontal',
+            2,
+          ),
+        ],
       },
     };
   }
 
   /**
-   * 逐一單點修改 SimState 全部 29 個葉節點與陣列欄位。
+   * 逐一單點修改 SimState 全部葉節點與陣列欄位（含 T-08 新增之平 A、雙模衝刺與作用中判定框欄位）。
    * 每一條 mutation 只修改目標單一欄位，驗證該欄位必定進入 hashSimState。
    */
   const FIELD_MUTATIONS: Readonly<Record<string, (base: SimState) => SimState>> = {
@@ -483,6 +539,10 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
       inputBuffer: { ...b.inputBuffer, pressedFrame: b.inputBuffer.pressedFrame + 1 },
     }),
     inCombat: (b) => ({ ...b, inCombat: !b.inCombat }),
+    nextAttackInstanceId: (b) => ({
+      ...b,
+      nextAttackInstanceId: b.nextAttackInstanceId + 1,
+    }),
     'spawn.x': (b) => ({ ...b, spawn: { ...b.spawn, x: b.spawn.x + 1 } }),
     'spawn.y': (b) => ({ ...b, spawn: { ...b.spawn, y: b.spawn.y + 1 } }),
     'player.state': (b) => ({ ...b, player: { ...b.player, state: 'Run' } }),
@@ -543,6 +603,96 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
       ...b,
       player: { ...b.player, hitAttackInstanceIds: [101, 203] },
     }),
+    'player.melee.phase': (b) => ({
+      ...b,
+      player: { ...b.player, melee: { ...b.player.melee, phase: 'recovery' } },
+    }),
+    'player.melee.direction': (b) => ({
+      ...b,
+      player: { ...b.player, melee: { ...b.player.melee, direction: 'up' } },
+    }),
+    'player.melee.comboStep': (b) => ({
+      ...b,
+      player: { ...b.player, melee: { ...b.player.melee, comboStep: b.player.melee.comboStep + 1 } },
+    }),
+    'player.melee.attackInstanceId': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        melee: { ...b.player.melee, attackInstanceId: b.player.melee.attackInstanceId + 1 },
+      },
+    }),
+    'player.melee.comboQueued': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        melee: { ...b.player.melee, comboQueued: !b.player.melee.comboQueued },
+      },
+    }),
+    'player.melee.downBounceApplied': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        melee: { ...b.player.melee, downBounceApplied: !b.player.melee.downBounceApplied },
+      },
+    }),
+    'player.melee.hitTargetIds': (b) => ({
+      ...b,
+      player: { ...b.player, melee: { ...b.player.melee, hitTargetIds: [11, 23] } },
+    }),
+    'player.dash.phase': (b) => ({
+      ...b,
+      player: { ...b.player, dash: { ...b.player.dash, phase: 'recovery' } },
+    }),
+    'player.dash.direction': (b) => ({
+      ...b,
+      player: { ...b.player, dash: { ...b.player.dash, direction: -1 } },
+    }),
+    'player.dash.iDashCooldownFrames': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        dash: { ...b.player.dash, iDashCooldownFrames: b.player.dash.iDashCooldownFrames + 1 },
+      },
+    }),
+    'player.dash.normalDashCooldownFrames': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        dash: {
+          ...b.player.dash,
+          normalDashCooldownFrames: b.player.dash.normalDashCooldownFrames + 1,
+        },
+      },
+    }),
+    'player.dash.airNormalDashUsesLeft': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        dash: {
+          ...b.player.dash,
+          airNormalDashUsesLeft: b.player.dash.airNormalDashUsesLeft + 1,
+        },
+      },
+    }),
+    'player.activeHitboxes': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        activeHitboxes: [
+          createAttackHitbox(
+            {
+              ...b.player.activeHitboxes[0].box,
+              x: b.player.activeHitboxes[0].box.x + 1,
+            },
+            b.player.activeHitboxes[0].damage,
+            b.player.activeHitboxes[0].attackInstanceId,
+            b.player.activeHitboxes[0].direction,
+            b.player.activeHitboxes[0].comboStep,
+          ),
+        ],
+      },
+    }),
   };
 
   it('編譯期鍵集合與執行期 SimState 所有葉節點／陣列欄位完全一致（新增未納入雜湊欄位時必失敗）', () => {
@@ -565,6 +715,12 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
     );
     expect(Object.keys(initialState.player).sort()).toEqual(
       Object.keys(EXPECTED_PLAYER_STATE_KEYS).sort(),
+    );
+    expect(Object.keys(initialState.player.melee).sort()).toEqual(
+      Object.keys(EXPECTED_PLAYER_MELEE_KEYS).sort(),
+    );
+    expect(Object.keys(initialState.player.dash).sort()).toEqual(
+      Object.keys(EXPECTED_PLAYER_DASH_KEYS).sort(),
     );
 
     // 執行期遞迴列舉真實 SimState（初始狀態與完整狀態），雙向斷言零遺漏、零幽靈鍵
@@ -652,5 +808,32 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
       },
     });
     expect(new Set([emptyBufferHash, ...hashes]).size).toBe(actions.length + 1);
+  });
+
+  it('陣列欄位 activeHitboxes 的空陣列與各屬性（座標、尺寸、傷害、ID、方向、段數）改變皆產生不同雜湊', () => {
+    const base = createRichBaseState();
+    const hb = base.player.activeHitboxes[0];
+    const hitboxCases: readonly (readonly AttackHitbox[])[] = [
+      [],
+      [hb],
+      [{ ...hb, box: { ...hb.box, x: hb.box.x + 1 } }],
+      [{ ...hb, box: { ...hb.box, y: hb.box.y + 1 } }],
+      [{ ...hb, box: { ...hb.box, width: hb.box.width + 1 } }],
+      [{ ...hb, box: { ...hb.box, height: hb.box.height + 1 } }],
+      [{ ...hb, damage: hb.damage + 1 }],
+      [{ ...hb, attackInstanceId: hb.attackInstanceId + 1 }],
+      [{ ...hb, direction: 'down' }],
+      [{ ...hb, comboStep: hb.comboStep + 1 }],
+    ];
+    const hashes = hitboxCases.map((activeHitboxes) =>
+      hashSimState({
+        ...base,
+        player: {
+          ...base.player,
+          activeHitboxes,
+        },
+      }),
+    );
+    expect(new Set(hashes).size).toBe(hitboxCases.length);
   });
 });

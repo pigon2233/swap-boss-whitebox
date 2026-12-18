@@ -16,7 +16,9 @@ import {
 } from './buffer';
 import { validateTunablesConfig, type TunablesConfig } from './config';
 import { resolvePlayerDamage, type DamageSource } from './damage';
+import { applyDashCooldownOnEnd, isDashState, tickDashCooldowns } from './dash';
 import { assertSafeInteger } from './fixed';
+import type { AttackHitResult, AttackTarget } from './hitbox';
 import {
   assertInputMask,
   INPUT_BITS,
@@ -25,6 +27,7 @@ import {
   type InputMask,
 } from './input';
 import { transitionPlayerState, type SimEvent } from './log';
+import { resolvePlayerMeleeHits } from './melee';
 import {
   NO_PLAYER_FRAME_MOVE_FLAGS,
   resolveBasicMoveState,
@@ -36,6 +39,7 @@ import {
 import type { RngState } from './rng';
 import {
   assertSimStateIntegers,
+  createIdleMeleeState,
   resetWhiteboxState,
   type PlayerState,
   type SimState,
@@ -54,10 +58,11 @@ export const STEP_STAGE_ORDER = [
 
 export type StepStageName = (typeof STEP_STAGE_ORDER)[number];
 
-/** 單幀模擬結果：全新不可變狀態 ＋ 附加輸出事件（events 不納入狀態雜湊）。 */
+/** 單幀模擬結果：全新不可變狀態 ＋ 附加輸出事件與命中紀錄（附加輸出不納入狀態雜湊）。 */
 export interface StepResult {
   readonly state: SimState;
   readonly events: readonly SimEvent[];
+  readonly attackHits: readonly AttackHitResult[];
 }
 
 /** 傳遞給各階段的唯讀上下文快照。 */
@@ -96,28 +101,40 @@ export interface StepHooks {
 
 /**
  * step 函式可選參數：
- * - 傳入 world 時執行完整白盒房間邏輯（基礎移動、硬直移動、Dead 鎖定、reset 與 Dead 自動重置）；
+ * - 傳入 world 時執行完整白盒房間邏輯（基礎移動、三段平 A、雙模衝刺、硬直移動、Dead 鎖定、reset 與 Dead 自動重置）；
  * - 傳入 damageSources 時於階段 5 執行一般化玩家受擊判定；
+ * - 傳入 attackTargets 時於階段 5 執行玩家平 A 判定框命中結算；
  * - 未傳入 world 時維持 T-03 純骨架流程，確保既有骨架測試完全相容。
  */
 export interface StepOptions {
   readonly world?: WorldData;
   readonly damageSources?: readonly DamageSource[];
+  readonly attackTargets?: readonly AttackTarget[];
   readonly hooks?: StepHooks;
 }
 
 interface WorkingStepState {
   inCombat: boolean;
+  nextAttackInstanceId: number;
   rng: RngState;
   inputBuffer: InputBufferState;
   player: PlayerState;
   events: SimEvent[];
+  attackHits: AttackHitResult[];
 }
 
 function clonePlayerForStep(player: PlayerState): PlayerState {
   return {
     ...player,
     hitAttackInstanceIds: [...player.hitAttackInstanceIds],
+    melee: {
+      ...player.melee,
+      hitTargetIds: [...player.melee.hitTargetIds],
+    },
+    dash: {
+      ...player.dash,
+    },
+    activeHitboxes: [...player.activeHitboxes],
   };
 }
 
@@ -192,6 +209,7 @@ export function step(
   const currentFrame = assertSafeInteger(state.frame, 'state.frame');
   const world = options?.world;
   const damageSources = options?.damageSources;
+  const attackTargets = options?.attackTargets;
   const hooks = options?.hooks;
 
   // 階段 1：輸入取樣
@@ -208,15 +226,18 @@ export function step(
     return {
       state: resetResult.state,
       events: [resetResult.event],
+      attackHits: [],
     };
   }
 
   const working: WorkingStepState = {
     inCombat: state.inCombat,
+    nextAttackInstanceId: state.nextAttackInstanceId,
     rng: { ...state.rng },
     inputBuffer: { ...state.inputBuffer },
     player: clonePlayerForStep(state.player),
     events: [],
+    attackHits: [],
   };
 
   applyStageHook(
@@ -257,11 +278,15 @@ export function step(
     const smResult = stepPlayerStateMachine(
       working.player,
       working.inputBuffer,
+      input,
+      working.inCombat,
+      working.nextAttackInstanceId,
       currentFrame,
       config,
     );
     working.player = smResult.player;
     working.inputBuffer = smResult.inputBuffer;
+    working.nextAttackInstanceId = smResult.nextAttackInstanceId;
     moveFlags = smResult.flags;
     appendEvents(working.events, smResult.events);
   } else if (
@@ -314,9 +339,28 @@ export function step(
     hooks?.onMoveAndCollide,
   );
 
-  // 階段 5：Hitbox／Hurtbox 結算（一般化玩家受擊入口，GDD 第 2.1、9.3、10.4 節）
+  // 階段 5：Hitbox／Hurtbox 結算（先結算玩家平 A 命中目標，再結算一般化玩家受擊入口，GDD 第 2.1、9.3、10.2、10.4 節）
+  if (
+    attackTargets !== undefined &&
+    attackTargets.length > 0 &&
+    working.player.activeHitboxes.length > 0
+  ) {
+    const meleeHitResult = resolvePlayerMeleeHits(
+      working.player,
+      attackTargets,
+      currentFrame,
+      config,
+    );
+    working.player = meleeHitResult.player;
+    for (let i = 0; i < meleeHitResult.hits.length; i++) {
+      working.attackHits.push(meleeHitResult.hits[i]);
+    }
+  }
+
   let hurtAppliedThisFrame = false;
+  let dashInterruptedByHitThisFrame = false;
   if (damageSources !== undefined && damageSources.length > 0) {
+    const prevStateBeforeDamage = working.player.state;
     const dmgResult = resolvePlayerDamage(
       working.player,
       damageSources,
@@ -327,6 +371,33 @@ export function step(
     appendEvents(working.events, dmgResult.events);
     if (dmgResult.hit) {
       hurtAppliedThisFrame = true;
+      // 受擊進入 HurtStun／Dead 時清除進行中的平 A 子狀態與作用中判定框
+      working.player = {
+        ...working.player,
+        melee: createIdleMeleeState(),
+        activeHitboxes: [],
+      };
+      // 若衝刺（啟動／後搖無保護期間）被受擊中斷，於非致命時依規則起算衝刺冷卻並清除衝刺階段
+      if (isDashState(prevStateBeforeDamage)) {
+        if (!dmgResult.fatal) {
+          working.player = applyDashCooldownOnEnd(
+            working.player,
+            prevStateBeforeDamage,
+            working.inCombat,
+            config,
+          );
+          dashInterruptedByHitThisFrame = true;
+        } else {
+          working.player = {
+            ...working.player,
+            dash: {
+              ...working.player.dash,
+              phase: 'none',
+              direction: 0,
+            },
+          };
+        }
+      }
       if (dmgResult.fatal) {
         // Dead 鎖定全部輸入，清除殘留緩衝
         working.inputBuffer = createEmptyInputBuffer();
@@ -352,7 +423,10 @@ export function step(
     working.player = tickPlayerMoveTimers(working.player, wasOnGround, moveFlags);
   }
 
-  // 6c. 獨立無敵幀計數器（不隨狀態轉換清除，GDD 第 2.2、9.3 節）與狀態幀計數器
+  // 6c. 衝刺冷卻（僅於戰鬥中倒數，GDD 第 3、10.3 節）、獨立無敵幀計數器（不隨狀態轉換清除）與狀態幀計數器
+  if (!dashInterruptedByHitThisFrame) {
+    working.player = tickDashCooldowns(working.player, working.inCombat);
+  }
   // 若本幀階段 5 剛觸發受擊進入 HurtStun／Dead，則保留剛設定的 invulnFrames 與 stateFrame (0)，
   // 使下一幀成為完整 20F 硬直／65F 無敵／60F 死亡自動重置倒數的第 1 幀。
   if (!hurtAppliedThisFrame) {
@@ -404,6 +478,7 @@ export function step(
     return {
       state: resetResult.state,
       events: working.events,
+      attackHits: working.attackHits,
     };
   }
 
@@ -413,6 +488,7 @@ export function step(
     prevInputMask: input.held,
     inputBuffer: { ...working.inputBuffer },
     inCombat: working.inCombat,
+    nextAttackInstanceId: working.nextAttackInstanceId,
     spawn: { x: state.spawn.x, y: state.spawn.y },
     player: clonePlayerForStep(working.player),
   };
@@ -423,5 +499,6 @@ export function step(
   return {
     state: nextState,
     events: working.events,
+    attackHits: working.attackHits,
   };
 }

@@ -425,7 +425,7 @@ describe('HP 歸零進 Dead、Dead 鎖定輸入、inCombat 與白盒重置（GDD
       attackInstanceId: 400,
       side: 'right',
     });
-    const deadRes = step(state, INPUT_BITS.RIGHT | INPUT_BITS.ATTACK, goldenConfig, {
+    const deadRes = step(state, INPUT_BITS.RIGHT | INPUT_BITS.SWAP, goldenConfig, {
       world,
       damageSources: [fatalHit],
     });

@@ -9,6 +9,14 @@ import { getSolidContacts } from './collision';
 import type { TunablesConfig } from './config';
 import { assertAllIntegers, assertSafeInteger } from './fixed';
 import {
+  assertAttackHitbox,
+  MELEE_DIRECTION_IDS,
+  MELEE_PHASE_IDS,
+  type AttackHitbox,
+  type MeleeDirection,
+  type MeleePhase,
+} from './hitbox';
+import {
   assertInputMask,
   INPUT_MASK_NONE,
   type AxisValue,
@@ -48,6 +56,80 @@ export const PLAYER_STATE_IDS: Readonly<Record<PlayerStateKind, number>> = {
 /** 朝向：1 代表向右，-1 代表向左。 */
 export type Facing = 1 | -1;
 
+/** 衝刺階段列舉（啟動／持續／後搖，GDD 第 10.3 節）。 */
+export type DashPhase = 'none' | 'startup' | 'active' | 'recovery';
+
+/** 衝刺階段固定整數代碼（供狀態雜湊依固定整數序列化使用）。 */
+export const DASH_PHASE_IDS: Readonly<Record<DashPhase, number>> = {
+  none: 0,
+  startup: 1,
+  active: 2,
+  recovery: 3,
+};
+
+/** 玩家近戰三段平 A 狀態（起手／判定中／後搖分開記錄，GDD 第 2.1、10.2 節）。 */
+export interface PlayerMeleeState {
+  readonly phase: MeleePhase;
+  readonly direction: MeleeDirection;
+  /** 當前連段段數（0 代表非攻擊狀態；1..comboLength 代表第 1..N 段）。 */
+  readonly comboStep: number;
+  /** 當前攻擊實例唯一識別碼（0 代表非攻擊狀態；>= 1 代表有效 AttackInstanceID）。 */
+  readonly attackInstanceId: number;
+  /** 後搖期間是否已預約接續下一段連段。 */
+  readonly comboQueued: boolean;
+  /** 本次下劈攻擊實例是否已觸發過命中回彈。 */
+  readonly downBounceApplied: boolean;
+  /** 本次攻擊實例已命中過之目標 ID 清單（同一 AttackInstanceID 不重複命中同一目標）。 */
+  readonly hitTargetIds: readonly number[];
+}
+
+/** 玩家同鍵雙模衝刺狀態（GDD 第 2.1、8、10.3 節）。 */
+export interface PlayerDashState {
+  readonly phase: DashPhase;
+  /** 衝刺水平方向（-1 向左、1 向右、0 非衝刺中）。 */
+  readonly direction: AxisValue;
+  /** 無敵衝刺剩餘冷卻幀數（0 代表就緒；只在戰鬥中倒數，從衝刺結束當幀起算）。 */
+  readonly iDashCooldownFrames: number;
+  /** 一般衝刺剩餘冷卻幀數（0 代表就緒；只在戰鬥中倒數，從衝刺結束當幀起算）。 */
+  readonly normalDashCooldownFrames: number;
+  /** 空中剩餘一般衝刺次數（著地或下劈命中時重置為 config.dash.normalDash.airUses）。 */
+  readonly airNormalDashUsesLeft: number;
+}
+
+/** 初始攻擊實例識別碼起始值（結構常數：正整數單調遞增）。 */
+export const INITIAL_ATTACK_INSTANCE_ID = 1;
+
+/** 建立非攻擊狀態的預設平 A 子狀態。 */
+export function createIdleMeleeState(): PlayerMeleeState {
+  return {
+    phase: 'none',
+    direction: 'none',
+    comboStep: 0,
+    attackInstanceId: 0,
+    comboQueued: false,
+    downBounceApplied: false,
+    hitTargetIds: [],
+  };
+}
+
+/** 建立初始衝刺子狀態（從設定檔讀取空中一般衝刺次數初值）。 */
+export function createInitialDashState(config: TunablesConfig): PlayerDashState {
+  const airUses = assertSafeInteger(
+    config.dash.normalDash.airUses,
+    'config.dash.normalDash.airUses',
+  );
+  if (airUses < 0) {
+    throw new Error(`config.dash.normalDash.airUses 不可為負數，實際值：${airUses}`);
+  }
+  return {
+    phase: 'none',
+    direction: 0,
+    iDashCooldownFrames: 0,
+    normalDashCooldownFrames: 0,
+    airNormalDashUsesLeft: airUses,
+  };
+}
+
 /** 玩家核心狀態（所有座標、速度、尺寸與計時器皆為整數，定點比例 1px = 256 單位）。 */
 export interface PlayerState {
   readonly state: PlayerStateKind;
@@ -76,6 +158,12 @@ export interface PlayerState {
   readonly wallJumpLockDir: AxisValue;
   /** 本輪已對玩家實際結算過傷害的 AttackInstanceID 清單（同一 ID 不重複扣血，GDD 第 9.3 節）。 */
   readonly hitAttackInstanceIds: readonly number[];
+  /** 近戰三段平 A 子狀態（起手／判定中／後搖與連段追蹤）。 */
+  readonly melee: PlayerMeleeState;
+  /** 同鍵雙模衝刺子狀態（階段、冷卻與空中一般衝刺次數）。 */
+  readonly dash: PlayerDashState;
+  /** 本幀作用中的玩家攻擊判定框清單（非判定中為空陣列；供階段 5 結算與渲染層唯讀繪製）。 */
+  readonly activeHitboxes: readonly AttackHitbox[];
 }
 
 /** 頂層模擬狀態（RNG 內部狀態、上一幀輸入遮罩、單格輸入緩衝與戰鬥狀態皆置於模擬狀態內）。 */
@@ -86,6 +174,8 @@ export interface SimState {
   readonly inputBuffer: InputBufferState;
   /** 是否處於戰鬥中（GDD 第 10.4 節：白盒房間從載入或重置起為 true，直到下一次重置）。 */
   readonly inCombat: boolean;
+  /** 下一個分配給攻擊實例的唯一正整數識別碼（單調遞增，重置時回復為 1）。 */
+  readonly nextAttackInstanceId: number;
   /** 白盒起始出生點座標（供自動重置與 reset 輸入還原玩家位置）。 */
   readonly spawn: SpawnPoint;
   readonly player: PlayerState;
@@ -161,6 +251,9 @@ function buildInitialPlayerState(
     wallJumpLockFrames: 0,
     wallJumpLockDir: 0,
     hitAttackInstanceIds: [],
+    melee: createIdleMeleeState(),
+    dash: createInitialDashState(config),
+    activeHitboxes: [],
   };
 }
 
@@ -185,6 +278,7 @@ export function createInitialSimState(
     prevInputMask: INPUT_MASK_NONE,
     inputBuffer: createEmptyInputBuffer(),
     inCombat: true,
+    nextAttackInstanceId: INITIAL_ATTACK_INSTANCE_ID,
     spawn: { x: spawnX, y: spawnY },
     player: buildInitialPlayerState(config, spawnX, spawnY, world),
   };
@@ -228,6 +322,7 @@ export function resetWhiteboxState(
     prevInputMask,
     inputBuffer: createEmptyInputBuffer(),
     inCombat: true,
+    nextAttackInstanceId: INITIAL_ATTACK_INSTANCE_ID,
     spawn: { x: spawnX, y: spawnY },
     player: resetPlayer,
   };
@@ -260,6 +355,11 @@ export function assertSimStateIntegers(state: SimState): void {
   if (typeof state.inCombat !== 'boolean') {
     throw new Error(`state.inCombat 必須為布林值，實際型別：${typeof state.inCombat}`);
   }
+  if (state.nextAttackInstanceId <= 0) {
+    throw new Error(
+      `state.nextAttackInstanceId 必須為正整數，實際值：${state.nextAttackInstanceId}`,
+    );
+  }
 
   const p = state.player;
   if (p.stateFrame < 0) {
@@ -291,5 +391,61 @@ export function assertSimStateIntegers(state: SimState): void {
   }
   if (p.facing !== 1 && p.facing !== -1) {
     throw new Error(`player.facing 必須為 1 或 -1，實際值：${String(p.facing)}`);
+  }
+
+  // 驗證近戰平 A 子狀態
+  if (MELEE_PHASE_IDS[p.melee.phase] === undefined) {
+    throw new Error(`player.melee.phase 無效：${String(p.melee.phase)}`);
+  }
+  if (MELEE_DIRECTION_IDS[p.melee.direction] === undefined) {
+    throw new Error(`player.melee.direction 無效：${String(p.melee.direction)}`);
+  }
+  if (p.melee.comboStep < 0) {
+    throw new Error(`player.melee.comboStep 不可為負數，實際值：${p.melee.comboStep}`);
+  }
+  if (p.melee.attackInstanceId < 0) {
+    throw new Error(
+      `player.melee.attackInstanceId 不可為負數，實際值：${p.melee.attackInstanceId}`,
+    );
+  }
+  if (typeof p.melee.comboQueued !== 'boolean') {
+    throw new Error(
+      `player.melee.comboQueued 必須為布林值，實際型別：${typeof p.melee.comboQueued}`,
+    );
+  }
+  if (typeof p.melee.downBounceApplied !== 'boolean') {
+    throw new Error(
+      `player.melee.downBounceApplied 必須為布林值，實際型別：${typeof p.melee.downBounceApplied}`,
+    );
+  }
+
+  // 驗證衝刺子狀態
+  if (DASH_PHASE_IDS[p.dash.phase] === undefined) {
+    throw new Error(`player.dash.phase 無效：${String(p.dash.phase)}`);
+  }
+  if (p.dash.direction !== -1 && p.dash.direction !== 0 && p.dash.direction !== 1) {
+    throw new Error(
+      `player.dash.direction 必須為 -1、0 或 1，實際值：${String(p.dash.direction)}`,
+    );
+  }
+  if (p.dash.iDashCooldownFrames < 0) {
+    throw new Error(
+      `player.dash.iDashCooldownFrames 不可為負數，實際值：${p.dash.iDashCooldownFrames}`,
+    );
+  }
+  if (p.dash.normalDashCooldownFrames < 0) {
+    throw new Error(
+      `player.dash.normalDashCooldownFrames 不可為負數，實際值：${p.dash.normalDashCooldownFrames}`,
+    );
+  }
+  if (p.dash.airNormalDashUsesLeft < 0) {
+    throw new Error(
+      `player.dash.airNormalDashUsesLeft 不可為負數，實際值：${p.dash.airNormalDashUsesLeft}`,
+    );
+  }
+
+  // 驗證作用中攻擊判定框
+  for (let i = 0; i < p.activeHitboxes.length; i++) {
+    assertAttackHitbox(p.activeHitboxes[i]);
   }
 }
