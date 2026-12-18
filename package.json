@@ -9,7 +9,8 @@
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "golden:update": "vite-node tests/fixtures/scripts/update-golden.ts"
+    "golden:update": "vite-node tests/fixtures/scripts/update-golden.ts",
+    "h1:run": "vite-node --script tools/h1-runner.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

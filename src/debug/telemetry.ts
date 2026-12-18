@@ -508,6 +508,8 @@ export class TelemetryCollector {
   private defaultBossKeyMoveDamage: number;
   private completedRounds: TelemetryRoundReport[] = [];
   private current: MutableRoundState;
+  /** 上一次 consumeStep 消費後的模擬幀號（用於偵測停用空窗或模擬狀態被替換）。 */
+  private lastConsumedFrame: number | null = null;
 
   constructor(options: TelemetryCollectorOptions) {
     const cfg = options.config;
@@ -612,6 +614,7 @@ export class TelemetryCollector {
     if (!this.enabled) {
       return;
     }
+    this.handleFrameDiscontinuity(result.state.frame);
     this.syncConfig(config);
     this.consumeEvents(result.telemetryEvents, {
       frame: result.state.frame,
@@ -623,6 +626,26 @@ export class TelemetryCollector {
       chainHitWindowFrames: config.whitebox.chainHitWindowFrames,
       bossKeyMoveDamageConfig: config.damage.bossKeyMoveDamage,
     });
+  }
+
+  /**
+   * 幀號不連續時清除跨幀追蹤器，避免未觀測期間的舊資料汙染後續統計：
+   * - 幀號倒退：模擬狀態已換成另一場戰鬥（例如開始錄製回到 frame 0），先封存舊輪次。
+   * - 幀號跳增：中途有未觀測的幀（例如停用後再啟用），保留本輪累計，只清除待配對資料。
+   */
+  private handleFrameDiscontinuity(nextFrame: number): void {
+    const last = this.lastConsumedFrame;
+    this.lastConsumedFrame = nextFrame;
+    if (last === null || nextFrame === last + 1) {
+      return;
+    }
+    if (nextFrame <= last && this.current.framesObserved > 0) {
+      this.archiveCurrentRound('manual_archive');
+      return;
+    }
+    this.current.pendingSwap = null;
+    this.current.activeBossWindow = null;
+    this.current.lastActualHitFrame = null;
   }
 
   /** 消費單幀或多幀遙測事件清單（僅於啟用時生效）。 */

@@ -211,8 +211,14 @@ function emitBossStage3Telemetry(
     (postBoss.currentMove !== preBoss.currentMove ||
       postBoss.phase !== 'recovery' ||
       postBoss.phaseFrame < preBoss.phaseFrame);
+  // 後搖 0F 時 active 會直接銜接下一招；連出同一招時 currentMove 不變，須改由階段／段數回捲辨識
   const exitedActiveToNextMove =
-    preBoss.phase === 'active' && postBoss.currentMove !== preBoss.currentMove;
+    preBoss.phase === 'active' &&
+    (postBoss.currentMove !== preBoss.currentMove ||
+      postBoss.phase === 'telegraph' ||
+      (postBoss.phase === 'active' &&
+        postBoss.attackInstanceId !== preBoss.attackInstanceId &&
+        postBoss.segmentIndex <= preBoss.segmentIndex));
 
   if ((exitedRecovery || exitedActiveToNextMove) && preBoss.currentMove !== null) {
     out.push(createBossMoveEndedEvent(frame, preBoss.currentMove, false));
@@ -571,8 +577,11 @@ export function step(
     working.nextAttackInstanceId = bossSmResult.nextAttackInstanceId;
 
     // 遙測附加事件順序：先結算 Boss 階段轉換（含判定結束與新招開始），再記錄本幀玩家動作（換位／衝刺）
+    // 傳送途中受致命傷時 HP 已歸零但仍為 Swap（第 5 幀才轉 Dead），須以 HP 一併判定存活
     const playerAliveForBossSegment =
-      prePlayerForTelemetry.state !== 'Dead' && working.player.state !== 'Dead';
+      prePlayerForTelemetry.state !== 'Dead' &&
+      working.player.state !== 'Dead' &&
+      working.player.hp > 0;
     emitBossStage3Telemetry(
       preBossForTelemetry,
       working.boss,

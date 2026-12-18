@@ -976,3 +976,151 @@ describe('T-15 血量傷害結算、重置封存輪次歸零與 JSON／CSV 匯�
     expect(offRun.snapshot.currentRound.framesObserved).toBe(0);
   });
 });
+
+describe('T-16 第二輪核心邏輯審查回歸（跨幀追蹤器洩漏、換位致命傷與招式邊界）', () => {
+  /** 建立 #1／#2 兩顆地面紀錄點且玩家已著地的初始狀態。 */
+  function makeTwoMarkerState(config: TunablesConfig, world: WorldData): SimState {
+    const base = createInitialSimState(config, 7, TEST_SPAWN, world);
+    const floorY = config.room.floor.y;
+    return {
+      ...base,
+      markers: [
+        createMarkerPoint(1, pxToFixed(250), floorY, 2, 0, 1),
+        createMarkerPoint(2, pxToFixed(400), floorY, 2, 0, 2),
+      ],
+      nextMarkerId: 3,
+    };
+  }
+
+  function hurtOnce(state: SimState, config: TunablesConfig, world: WorldData, attackId: number) {
+    const p = state.player;
+    return step(state, INPUT_MASK_NONE, config, {
+      world,
+      damageSources: [createDamageSource(createAabb(p.x, p.y, p.width, p.height), 1, attackId)],
+    });
+  }
+
+  it('換位途中停用遙測、於下一次換位途中再啟用：舊 pending 輸入不得配對到新換位', () => {
+    const config = loadConfig();
+    const world = createRoomFromConfig(config);
+    const collector = createTelemetryCollector(config);
+    let state = makeTwoMarkerState(config, world);
+
+    state = runFrames(state, 1, INPUT_BITS.SWAP_1, config, world, collector);
+    expect(state.player.state).toBe('Swap');
+    collector.setEnabled(false);
+    state = runFrames(state, 30, INPUT_MASK_NONE, config, world, collector);
+    state = runFrames(state, 1, INPUT_BITS.SWAP_2, config, world, collector);
+    expect(state.player.state).toBe('Swap');
+    collector.setEnabled(true);
+    state = runFrames(state, 6, INPUT_MASK_NONE, config, world, collector);
+    expect(collector.getCurrentRound().h3SwapLatency.samples).toEqual([]);
+
+    // 之後完整觀測到的換位仍精準為 4F
+    state = runFrames(state, 20, INPUT_MASK_NONE, config, world, collector);
+    state = runFrames(state, 1, INPUT_BITS.SWAP_1, config, world, collector);
+    runFrames(state, 6, INPUT_MASK_NONE, config, world, collector);
+    expect(collector.getCurrentRound().h3SwapLatency.samples).toEqual([4]);
+  });
+
+  it('模擬狀態被換回 frame 0（例如開始錄製）：封存舊輪次，且不得與新戰鬥串成連鎖吃招', () => {
+    const config = loadConfig();
+    const world = createRoomFromConfig(config);
+    const collector = createTelemetryCollector(config);
+    const fresh = createInitialSimState(config, 7, TEST_SPAWN, world);
+
+    collector.consumeStep(hurtOnce({ ...fresh, frame: 5000 }, config, world, 9001), config);
+    collector.consumeStep(hurtOnce(fresh, config, world, 9001), config);
+
+    const snapshot = collector.getSnapshot();
+    expect(snapshot.overallSummary.chainHitCount).toBe(0);
+    expect(snapshot.completedRounds.length).toBe(1);
+    expect(snapshot.completedRounds[0].totalHitsTaken).toBe(1);
+    expect(snapshot.currentRound.totalHitsTaken).toBe(1);
+    expect(snapshot.currentRound.startFrame).toBe(0);
+  });
+
+  it('傳送途中已受致命傷（HP 0、尚未轉入 Dead）時判定結束，不得計為成功迴避', () => {
+    const config = loadConfig();
+    const world = createRoomFromConfig(config);
+    const collector = createTelemetryCollector(config);
+    const base = makeTwoMarkerState(config, world);
+    let state: SimState = {
+      ...base,
+      nextAttackInstanceId: 501,
+      player: { ...base.player, hp: 1 },
+      boss: {
+        ...base.boss,
+        phase: 'active',
+        phaseFrame: config.boss.moves.markerEraser.activeFrames - 2,
+        currentMove: 'marker_wipe_wave',
+        lastScheduledMove: 'marker_wipe_wave',
+        segmentIndex: 1,
+        attackInstanceId: 500,
+        markerWipeApplied: true,
+      },
+    };
+    collector.consumeEvents([
+      createBossMoveStartedEvent(0, 'marker_wipe_wave', 'telegraph'),
+      createBossSegmentStartedEvent(0, 'marker_wipe_wave', 1, 500),
+    ]);
+
+    const p = state.player;
+    const first = step(state, INPUT_BITS.SWAP_1, config, {
+      world,
+      damageSources: [createDamageSource(createAabb(p.x, p.y, p.width, p.height), 1, 9001)],
+    });
+    collector.consumeStep(first, config);
+    state = first.state;
+    expect(state.player.state).toBe('Swap');
+    expect(state.player.hp).toBe(0);
+
+    let endedWhileSwap = false;
+    for (let i = 0; i < 20 && state.player.state !== 'Dead'; i++) {
+      const res = step(state, INPUT_MASK_NONE, config, { world });
+      collector.consumeStep(res, config);
+      if (res.telemetryEvents.some((e) => e.type === 'boss_segment_ended')) {
+        endedWhileSwap = res.state.player.state === 'Swap';
+      }
+      state = res.state;
+    }
+    expect(endedWhileSwap).toBe(true);
+    expect(state.player.state).toBe('Dead');
+    expect(collector.getCurrentRound().outcome).toBe('defeat');
+    expect(collector.getCurrentRound().dodgesTotal).toBe(0);
+  });
+
+  it('後搖 0F 且連出同一招時，每次出招仍各發一次 boss_move_started／boss_move_ended', () => {
+    const base = loadConfig();
+    const config: TunablesConfig = {
+      ...base,
+      boss: {
+        ...base.boss,
+        openingWaitFrames: 0,
+        scheduleWeights: [0, 1, 0, 0],
+        moves: {
+          ...base.boss.moves,
+          tripleCharge: { ...base.boss.moves.tripleCharge, recoveryFrames: 0 },
+        },
+      },
+    };
+    const world = createRoomFromConfig(config);
+    let state = createInitialSimState(config, 7, TEST_SPAWN, world);
+    let started = 0;
+    let ended = 0;
+    let firstSegments = 0;
+    for (let i = 0; i < 400; i++) {
+      const res = step(state, INPUT_MASK_NONE, config, { world });
+      for (const ev of res.telemetryEvents) {
+        if (ev.type === 'boss_move_started') started += 1;
+        if (ev.type === 'boss_move_ended') ended += 1;
+        if (ev.type === 'boss_segment_started' && ev.segmentIndex === 1) firstSegments += 1;
+      }
+      state = res.state;
+    }
+    expect(firstSegments).toBeGreaterThan(1);
+    expect(started - firstSegments).toBeGreaterThanOrEqual(0);
+    expect(started - firstSegments).toBeLessThanOrEqual(1);
+    expect(started - ended).toBe(1);
+  });
+});

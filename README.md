@@ -12,6 +12,16 @@ TypeScript ＋ Vite ＋ Canvas 2D ＋ Vitest，瀏覽器執行，不使用遊戲
 | `npm run build` | 類型檢查（`tsc --noEmit`）＋ 建置到 `dist/` |
 | `npm test` | 執行 Vitest（`vitest run`） |
 | `npm run typecheck` | 只執行 `tsc --noEmit` |
+| `npm run golden:update` | 重新產生 `tests/golden/*.golden.json` 黃金重播基準檔 |
+| `npm run h1:run` | 執行 H1 批次驗證工具（4 套候選佈局 × 5 原型 × 10 輪＋標準隨機排程，輸出結果表與 H1 判定） |
+
+### H1 批次驗證工具進階選項（T-16）
+
+`npm run h1:run` 讀取 `config/tunables.json` 與 `tests/fixtures/h1-layouts.json`，並使用 `tests/fixtures/h1-script.ts` 固定反應腳本執行確定性模擬（可附帶 `--` 傳遞參數）：
+
+- 預設執行：`npm run h1:run`（`seed = 1000..1009`，共 10 輪）
+- 指定起始種子與輪數：`npm run h1:run -- --seed=2026 --rounds=10`
+- 輸出完整 JSON 報告：`npm run h1:run -- --json`
 
 ## 目錄骨架（T-01）
 
