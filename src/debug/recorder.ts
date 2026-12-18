@@ -5,9 +5,11 @@ import { normalizeLineEndings, validateTunablesConfig, type TunablesConfig } fro
 import { assertSafeInteger } from '../sim/fixed';
 import { hashConfig, hashSimState } from '../sim/hash';
 import { assertInputMask, type InputMask } from '../sim/input';
+import { extractStateTransitions, type StateTransitionLogEntry } from '../sim/log';
 import {
   clonePlainData,
   createReplayRecord,
+  INITIAL_HASH_MISMATCH_INDEX,
   parseReplayRecordJson,
   replaySimulation,
   validateReplayRecord,
@@ -18,7 +20,14 @@ import {
   type ReplayRunResult,
   type ReplayTunableEvent,
 } from '../sim/replay';
-import { assertSimStateIntegers, type SimState, type SpawnPoint } from '../sim/state';
+import {
+  assertSimStateIntegers,
+  createInitialSimState,
+  type SimState,
+  type SpawnPoint,
+} from '../sim/state';
+import { step } from '../sim/step';
+import type { WorldData } from '../sim/world';
 
 /** 開始錄製時的起始參數。 */
 export interface StartRecordingOptions {
@@ -245,4 +254,402 @@ export function verifyReplayRecord(
     mismatches,
     run,
   };
+}
+
+/** 逐幀重播雜湊比對狀態。 */
+export type ReplayHashStatus = 'IDLE' | 'MATCH' | 'MISMATCH';
+
+/** 啟動即時重播控制器之參數。 */
+export interface ReplayPlaybackStartOptions {
+  readonly record: ReplayRecord;
+  readonly initialConfig: TunablesConfig;
+  readonly world?: WorldData;
+  /** 可選：若提供自訂起始狀態則以該狀態起跑；未提供時依 record.seed 與 record.spawn 建立。 */
+  readonly initialState?: SimState;
+  /** 是否嚴格驗證 initialConfig 雜湊必等於 record.configHash（預設 true）。 */
+  readonly verifyConfigHash?: boolean;
+}
+
+/** 即時重播控制器單步推進結果。 */
+export interface ReplayPlaybackStepResult {
+  readonly frameIndex: number;
+  readonly inputMask: InputMask;
+  readonly state: SimState;
+  readonly activeConfig: TunablesConfig;
+  readonly activeConfigHash: string;
+  readonly configChanged: boolean;
+  readonly appliedTunableEvents: readonly ReplayTunableEvent[];
+  readonly transitions: readonly StateTransitionLogEntry[];
+  readonly actualHash: string;
+  readonly expectedHash: string | null;
+  readonly frameMatched: boolean | null;
+  readonly completed: boolean;
+}
+
+/** 即時重播控制器唯讀狀態摘要（供瀏覽器介面與單元測試讀取）。 */
+export interface ReplayPlaybackStatus {
+  /** 是否正處於即時重播推進狀態（重播中鍵盤與手動調參應鎖定）。 */
+  readonly active: boolean;
+  /** 是否已載入一份重播紀錄。 */
+  readonly loaded: boolean;
+  /** 是否已重播至最後一幀完成。 */
+  readonly completed: boolean;
+  /** 目前已重播的幀數（0..totalFrames）。 */
+  readonly currentFrame: number;
+  /** 紀錄總輸入幀數。 */
+  readonly totalFrames: number;
+  /** 紀錄使用的隨機種子（未載入時為 null）。 */
+  readonly seed: number | null;
+  /** 紀錄宣稱的起始設定檔雜湊（未載入時為 null）。 */
+  readonly expectedConfigHash: string | null;
+  /** 目前生效的設定檔雜湊（隨調參事件同步更新；未載入時為 null）。 */
+  readonly activeConfigHash: string | null;
+  /** 目前已套用的調參事件筆數。 */
+  readonly appliedTunableCount: number;
+  /** 紀錄總調參事件筆數。 */
+  readonly totalTunableCount: number;
+  /** 逐幀雜湊比對狀態：IDLE / MATCH / MISMATCH。 */
+  readonly hashStatus: ReplayHashStatus;
+  /** 紀錄是否包含可比對之預期雜湊（initialHash 或 frameHashes）。 */
+  readonly hasExpectedHashes: boolean;
+  /** 已完成比對之幀數（對應 frameHashes）。 */
+  readonly checkedFrames: number;
+  /** 預期總比對幀數（對應 frameHashes.length）。 */
+  readonly expectedFrames: number;
+  /** 累計不一致筆數（含 initialHash）。 */
+  readonly mismatchCount: number;
+  /** 首個不一致詳情（無不一致時為 null；frameIndex === -1 代表 initialHash 不一致）。 */
+  readonly firstMismatch: ReplayFrameMismatch | null;
+}
+
+/**
+ * 依錄製檔的 configHash 解析可用的起始設定：
+ * 1. 優先比對專案預設設定（config/tunables.json），涵蓋標準錄製與開錄前調參寫入 frame 0 的紀錄；
+ * 2. 次之比對目前調參設定（涵蓋使用者於外部以目前參數起錄的紀錄）；
+ * 3. 若皆不符則拋出明確錯誤，拒絕在未知起點設定下重播。
+ */
+export function resolveReplayInitialConfig(
+  record: ReplayRecord,
+  defaultConfig: TunablesConfig,
+  currentConfig: TunablesConfig,
+): { readonly config: TunablesConfig; readonly source: 'default' | 'current' } {
+  const validatedRecord = validateReplayRecord(record);
+  validateTunablesConfig(defaultConfig);
+  validateTunablesConfig(currentConfig);
+
+  const defaultHash = hashConfig(defaultConfig);
+  if (defaultHash === validatedRecord.configHash) {
+    return {
+      config: clonePlainData(defaultConfig),
+      source: 'default',
+    };
+  }
+
+  const currentHash = hashConfig(currentConfig);
+  if (currentHash === validatedRecord.configHash) {
+    return {
+      config: clonePlainData(currentConfig),
+      source: 'current',
+    };
+  }
+
+  throw new Error(
+    `重播起始設定檔雜湊不符：紀錄預期 ${validatedRecord.configHash}，預設設定為 ${defaultHash}，目前調參設定為 ${currentHash}`,
+  );
+}
+
+/**
+ * 純 TypeScript 即時重播控制器（無 DOM 依賴，供瀏覽器主迴圈與 Vitest 單元測試共用）。
+ * 依固定 60Hz 步進節奏由呼叫端逐幀呼叫 stepNext()，精準套用紀錄內之輸入遮罩與調參事件，
+ * 並以全專案唯一雜湊實作（src/sim/hash.ts）逐幀驗證 initialHash 與 frameHashes。
+ */
+export class ReplayPlaybackController {
+  private record: ReplayRecord | null = null;
+  private world: WorldData | undefined = undefined;
+  private state: SimState | null = null;
+  private activeConfig: TunablesConfig | null = null;
+  private activeConfigHash: string | null = null;
+  private tunableCursor = 0;
+  private appliedTunableCount = 0;
+  private currentFrameIndex = 0;
+  private playing = false;
+  private completed = false;
+  private hashStatus: ReplayHashStatus = 'IDLE';
+  private hasExpectedHashes = false;
+  private checkedFrames = 0;
+  private expectedFrames = 0;
+  private mismatchCount = 0;
+  private firstMismatch: ReplayFrameMismatch | null = null;
+
+  /** 載入錄製檔並初始化即時重播起點（同步驗證 configHash 與 initialHash）。 */
+  start(options: ReplayPlaybackStartOptions): ReplayPlaybackStatus {
+    const validatedRecord = validateReplayRecord(options.record);
+    const clonedInitialConfig = clonePlainData(options.initialConfig);
+    validateTunablesConfig(clonedInitialConfig);
+
+    const initialConfigHash = hashConfig(clonedInitialConfig);
+    const shouldVerifyConfigHash = options.verifyConfigHash !== false;
+    if (shouldVerifyConfigHash && initialConfigHash !== validatedRecord.configHash) {
+      throw new Error(
+        `重播起始設定檔雜湊不符：紀錄預期 ${validatedRecord.configHash}，實際設定為 ${initialConfigHash}`,
+      );
+    }
+
+    let initialState: SimState;
+    if (options.initialState !== undefined) {
+      assertSimStateIntegers(options.initialState);
+      initialState = options.initialState;
+    } else {
+      initialState = createInitialSimState(
+        clonedInitialConfig,
+        validatedRecord.seed,
+        validatedRecord.spawn ?? { x: 0, y: 0 },
+        options.world,
+      );
+    }
+
+    const actualInitialHash = hashSimState(initialState);
+    const hasInitial = validatedRecord.initialHash !== undefined;
+    const hasFrames = validatedRecord.frameHashes !== undefined;
+    const hasExpected = hasInitial || hasFrames;
+
+    let initialStatus: ReplayHashStatus = 'IDLE';
+    let firstMismatch: ReplayFrameMismatch | null = null;
+    let mismatchCount = 0;
+
+    if (hasInitial && validatedRecord.initialHash !== actualInitialHash) {
+      firstMismatch = {
+        frameIndex: INITIAL_HASH_MISMATCH_INDEX,
+        expectedHash: validatedRecord.initialHash!,
+        actualHash: actualInitialHash,
+      };
+      mismatchCount = 1;
+      initialStatus = 'MISMATCH';
+    } else if (hasExpected) {
+      initialStatus = 'MATCH';
+    }
+
+    this.record = validatedRecord;
+    this.world = options.world;
+    this.state = initialState;
+    this.activeConfig = clonedInitialConfig;
+    this.activeConfigHash = initialConfigHash;
+    this.tunableCursor = 0;
+    this.appliedTunableCount = 0;
+    this.currentFrameIndex = 0;
+    this.playing = validatedRecord.inputs.length > 0;
+    this.completed = validatedRecord.inputs.length === 0;
+    this.hashStatus = initialStatus;
+    this.hasExpectedHashes = hasExpected;
+    this.checkedFrames = 0;
+    this.expectedFrames = validatedRecord.frameHashes?.length ?? 0;
+    this.mismatchCount = mismatchCount;
+    this.firstMismatch = firstMismatch;
+
+    return this.getStatus();
+  }
+
+  /** 推進重播 1 個固定模擬幀（套用到期調參 → 執行 step → 逐幀雜湊比對）。 */
+  stepNext(): ReplayPlaybackStepResult | null {
+    if (
+      !this.playing ||
+      this.record === null ||
+      this.state === null ||
+      this.activeConfig === null ||
+      this.activeConfigHash === null
+    ) {
+      return null;
+    }
+
+    if (this.currentFrameIndex >= this.record.inputs.length) {
+      this.playing = false;
+      this.completed = true;
+      return null;
+    }
+
+    const frameIndex = this.currentFrameIndex;
+    const currentFrame = this.state.frame;
+    const tunableEvents = this.record.tunableEvents;
+
+    // 依生效幀號於該幀步進前套用所有已到期之調參事件（與 src/sim/replay.ts 行為完全一致）
+    let configChanged = false;
+    const appliedTunableEvents: ReplayTunableEvent[] = [];
+    while (
+      this.tunableCursor < tunableEvents.length &&
+      tunableEvents[this.tunableCursor].frame <= currentFrame
+    ) {
+      const ev = tunableEvents[this.tunableCursor];
+      this.activeConfig = clonePlainData(ev.config);
+      this.activeConfigHash = hashConfig(this.activeConfig);
+      this.appliedTunableCount += 1;
+      appliedTunableEvents.push(ev);
+      configChanged = true;
+      this.tunableCursor += 1;
+    }
+
+    const inputMask = this.record.inputs[frameIndex];
+    const stepResult = step(
+      this.state,
+      inputMask,
+      this.activeConfig,
+      this.world !== undefined ? { world: this.world } : undefined,
+    );
+    this.state = stepResult.state;
+
+    const actualHash = hashSimState(this.state);
+    let expectedHash: string | null = null;
+    let frameMatched: boolean | null = null;
+
+    if (this.record.frameHashes !== undefined) {
+      expectedHash = this.record.frameHashes[frameIndex];
+      this.checkedFrames += 1;
+      frameMatched = actualHash === expectedHash;
+      if (!frameMatched) {
+        this.mismatchCount += 1;
+        if (this.firstMismatch === null) {
+          this.firstMismatch = {
+            frameIndex,
+            expectedHash,
+            actualHash,
+          };
+        }
+        this.hashStatus = 'MISMATCH';
+      } else if (this.firstMismatch === null) {
+        this.hashStatus = 'MATCH';
+      }
+    }
+
+    this.currentFrameIndex += 1;
+    if (this.currentFrameIndex >= this.record.inputs.length) {
+      this.playing = false;
+      this.completed = true;
+    }
+
+    return {
+      frameIndex,
+      inputMask,
+      state: this.state,
+      activeConfig: this.activeConfig,
+      activeConfigHash: this.activeConfigHash,
+      configChanged,
+      appliedTunableEvents,
+      transitions: extractStateTransitions(stepResult.events),
+      actualHash,
+      expectedHash,
+      frameMatched,
+      completed: this.completed,
+    };
+  }
+
+  /** 手動停止目前重播（保留已比對進度與雜湊狀態供檢視）。 */
+  stop(): ReplayPlaybackStatus {
+    this.playing = false;
+    return this.getStatus();
+  }
+
+  /** 完全重置重播控制器回 IDLE 空閒狀態。 */
+  reset(): ReplayPlaybackStatus {
+    this.record = null;
+    this.world = undefined;
+    this.state = null;
+    this.activeConfig = null;
+    this.activeConfigHash = null;
+    this.tunableCursor = 0;
+    this.appliedTunableCount = 0;
+    this.currentFrameIndex = 0;
+    this.playing = false;
+    this.completed = false;
+    this.hashStatus = 'IDLE';
+    this.hasExpectedHashes = false;
+    this.checkedFrames = 0;
+    this.expectedFrames = 0;
+    this.mismatchCount = 0;
+    this.firstMismatch = null;
+    return this.getStatus();
+  }
+
+  /** 目前是否正在重播推進中。 */
+  isPlaying(): boolean {
+    return this.playing;
+  }
+
+  /** 取得目前重播中的唯讀模擬狀態（尚未載入時為 null）。 */
+  getState(): SimState | null {
+    return this.state;
+  }
+
+  /** 取得目前重播生效中的設定物件（尚未載入時為 null）。 */
+  getActiveConfig(): TunablesConfig | null {
+    return this.activeConfig;
+  }
+
+  /** 取得唯讀重播狀態摘要（供 UI 顯示與測試斷言）。 */
+  getStatus(): ReplayPlaybackStatus {
+    return {
+      active: this.playing,
+      loaded: this.record !== null,
+      completed: this.completed,
+      currentFrame: this.currentFrameIndex,
+      totalFrames: this.record?.inputs.length ?? 0,
+      seed: this.record?.seed ?? null,
+      expectedConfigHash: this.record?.configHash ?? null,
+      activeConfigHash: this.activeConfigHash,
+      appliedTunableCount: this.appliedTunableCount,
+      totalTunableCount: this.record?.tunableEvents.length ?? 0,
+      hashStatus: this.hashStatus,
+      hasExpectedHashes: this.hasExpectedHashes,
+      checkedFrames: this.checkedFrames,
+      expectedFrames: this.expectedFrames,
+      mismatchCount: this.mismatchCount,
+      firstMismatch: this.firstMismatch,
+    };
+  }
+}
+
+/** 依紀錄內容產生易讀之預設下載檔名。 */
+export function buildReplayExportFilename(record: ReplayRecord): string {
+  const validated = validateReplayRecord(record);
+  return `replay-seed${validated.seed}-${validated.inputs.length}f.json`;
+}
+
+/** 瀏覽器輔助：將 ReplayRecord 以 LF 換行 JSON 檔案下載。 */
+export function downloadReplayJson(
+  record: ReplayRecord,
+  filename?: string,
+): string {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') {
+    throw new Error('downloadReplayJson 僅能於瀏覽器環境呼叫');
+  }
+  const resolvedName = filename ?? buildReplayExportFilename(record);
+  const jsonText = exportReplayJson(record, true);
+  const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = resolvedName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(objectUrl);
+  return resolvedName;
+}
+
+/** 瀏覽器輔助：將 ReplayRecord 匯出為 LF 換行 JSON 並複製到剪貼簿。 */
+export async function copyReplayJsonToClipboard(
+  record: ReplayRecord,
+): Promise<boolean> {
+  const jsonText = exportReplayJson(record, true);
+  if (
+    typeof navigator === 'undefined' ||
+    navigator.clipboard === undefined ||
+    typeof navigator.clipboard.writeText !== 'function'
+  ) {
+    return false;
+  }
+  try {
+    await navigator.clipboard.writeText(jsonText);
+    return true;
+  } catch {
+    return false;
+  }
 }

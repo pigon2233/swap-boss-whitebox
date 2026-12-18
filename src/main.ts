@@ -9,6 +9,7 @@ import {
   createFrameControlState,
   cycleFrameSpeedDivisor,
   requestFrameStepOnce,
+  resumeFrameControl,
   setFrameSpeedDivisor,
   togglePauseFrameControl,
   type FrameControlState,
@@ -17,8 +18,17 @@ import {
 import {
   createDebugOverlay,
   isEditableEventTarget,
+  mountRecorderPanel,
   type DebugOverlayHandle,
 } from './debug/overlay';
+import {
+  importReplayJson,
+  InputRecorder,
+  ReplayPlaybackController,
+  resolveReplayInitialConfig,
+  type ReplayPlaybackStatus,
+  type ReplayPlaybackStepResult,
+} from './debug/recorder';
 import {
   applyTunableChange,
   createTunerState,
@@ -37,9 +47,11 @@ import {
 import { createSceneRenderer, type SceneRenderer } from './render/scene';
 import { parseTunablesJson, type TunablesConfig } from './sim/config';
 import { assertSafeInteger, pxToFixed } from './sim/fixed';
+import { hashConfig } from './sim/hash';
+import type { InputMask } from './sim/input';
 import { extractStateTransitions, type StateTransitionLogEntry } from './sim/log';
-import type { ReplayTunableEvent } from './sim/replay';
-import { createInitialSimState, type SimState } from './sim/state';
+import { clonePlainData, type ReplayRecord, type ReplayTunableEvent } from './sim/replay';
+import { createInitialSimState, type SimState, type SpawnPoint } from './sim/state';
 import { step } from './sim/step';
 import { createRoomFromConfig, type WorldData } from './sim/world';
 
@@ -66,10 +78,17 @@ export interface StartGameOptions {
   readonly onTunableChange?: (event: ReplayTunableEvent) => void;
 }
 
-/** 執行期除錯掛載控制柄（預留給後續 T-14 錄播與 T-15 遙測擴充）。 */
+/** 執行期除錯掛載控制柄（供 T-14 錄播與後續 T-15 遙測擴充）。 */
 export interface WhiteboxRuntimeHandle {
   readonly overlay: DebugOverlayHandle;
+  readonly recorder: InputRecorder;
+  readonly replayController: ReplayPlaybackController;
   setOnTunableChange(callback: ((event: ReplayTunableEvent) => void) | null): void;
+}
+
+/** advanceOneFrame 額外掛勾選項（供 T-14 錄製器逐固定步寫入輸入與雜湊）。 */
+export interface AdvanceOneFrameOptions {
+  readonly onStepExecuted?: (inputMask: InputMask, stateAfterStep: SimState) => void;
 }
 
 /** 取得畫布元素；找不到元素時拋出明確錯誤。 */
@@ -87,9 +106,23 @@ function createRenderer(canvas: HTMLCanvasElement, config: TunablesConfig): Scen
 }
 
 /** 建立初始模擬狀態（出生點座標由像素換算為定點整數）。 */
-function createSimulation(config: TunablesConfig, world: WorldData): SimState {
-  const spawn = { x: pxToFixed(SPAWN_X_PX), y: pxToFixed(SPAWN_Y_PX) };
-  return createInitialSimState(config, DEFAULT_SEED, spawn, world);
+function createSimulation(
+  config: TunablesConfig,
+  world: WorldData,
+  seed: number = DEFAULT_SEED,
+  spawn: SpawnPoint = { x: pxToFixed(SPAWN_X_PX), y: pxToFixed(SPAWN_Y_PX) },
+): SimState {
+  return createInitialSimState(config, seed, spawn, world);
+}
+
+/** 重播期間同步更新 TunerState 的目前設定與雜湊（不更動 defaultConfig）。 */
+function syncTunerStateConfig(tuner: TunerState, nextConfig: TunablesConfig): TunerState {
+  const cloned = clonePlainData(nextConfig);
+  return {
+    ...tuner,
+    currentConfig: cloned,
+    currentConfigHash: hashConfig(cloned),
+  };
 }
 
 /** 判斷兩份設定是否改變了需要重建渲染器之視覺參數。 */
@@ -120,6 +153,7 @@ export function advanceOneFrame(
   config: TunablesConfig,
   world: WorldData,
   latch: KeyboardLatchState,
+  options?: AdvanceOneFrameOptions,
 ): {
   readonly state: SimState;
   readonly frameControl: FrameControlState;
@@ -132,12 +166,17 @@ export function advanceOneFrame(
   let current = state;
   let currentLatch = latch;
   const transitions: StateTransitionLogEntry[] = [];
+  const onStepExecuted = options?.onStepExecuted;
 
   for (let i = 0; i < advance.stepsToRun; i++) {
     const consumed = consumeStepInput(currentLatch);
     const result = step(current, consumed.mask, config, { world });
     current = result.state;
     currentLatch = consumed.latch;
+
+    if (onStepExecuted !== undefined) {
+      onStepExecuted(consumed.mask, current);
+    }
 
     const stepTransitions = extractStateTransitions(result.events);
     for (let j = 0; j < stepTransitions.length; j++) {
@@ -155,15 +194,68 @@ export function advanceOneFrame(
 }
 
 /**
+ * 單次畫面重播推進：沿用同一個固定 60Hz 播放控制器（完整支援 F2 暫停、F3 單步與 F4 慢動作），
+ * 逐幀由 ReplayPlaybackController 驅動 step、套用調參事件並比對狀態雜湊。
+ */
+export function advanceReplayOneFrame(
+  controller: ReplayPlaybackController,
+  frameControl: FrameControlState,
+  deltaUs: number,
+): {
+  readonly frameControl: FrameControlState;
+  readonly stepsExecuted: number;
+  readonly lastStep: ReplayPlaybackStepResult | null;
+  readonly transitions: readonly StateTransitionLogEntry[];
+  readonly configChanged: boolean;
+  readonly latestConfig: TunablesConfig | null;
+} {
+  const advance = advanceFrameControlMicroseconds(frameControl, deltaUs);
+  const transitions: StateTransitionLogEntry[] = [];
+  let stepsExecuted = 0;
+  let lastStep: ReplayPlaybackStepResult | null = null;
+  let configChanged = false;
+  let latestConfig: TunablesConfig | null = null;
+
+  for (let i = 0; i < advance.stepsToRun; i++) {
+    const stepRes = controller.stepNext();
+    if (stepRes === null) {
+      break;
+    }
+    stepsExecuted += 1;
+    lastStep = stepRes;
+    if (stepRes.configChanged) {
+      configChanged = true;
+      latestConfig = stepRes.activeConfig;
+    }
+    for (let j = 0; j < stepRes.transitions.length; j++) {
+      transitions.push(stepRes.transitions[j]);
+    }
+    if (stepRes.completed) {
+      break;
+    }
+  }
+
+  return {
+    frameControl: advance.control,
+    stepsExecuted,
+    lastStep,
+    transitions,
+    configChanged,
+    latestConfig,
+  };
+}
+
+/**
  * 入口主函式：讀參數 → 建世界、初始狀態、播放控制器與除錯疊層 → 綁定鍵盤事件 → 啟動 requestAnimationFrame 迴圈。
  */
 export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
   const initialConfig = parseTunablesJson(tunablesRaw);
+  const defaultSpawn: SpawnPoint = { x: pxToFixed(SPAWN_X_PX), y: pxToFixed(SPAWN_Y_PX) };
   let tunerState: TunerState = createTunerState(initialConfig);
   const world = createRoomFromConfig(tunerState.currentConfig);
   const canvas = getGameCanvas();
   let renderer = createRenderer(canvas, tunerState.currentConfig);
-  let state = createSimulation(tunerState.currentConfig, world);
+  let state = createSimulation(tunerState.currentConfig, world, DEFAULT_SEED, defaultSpawn);
   let frameControl: FrameControlState = createFrameControlState(
     tunerState.currentConfig.meta.fps,
     MAX_STEPS_PER_FRAME,
@@ -172,6 +264,9 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
   let recentTransitions: StateTransitionLogEntry[] = [];
   let onTunableChangeCallback: ((event: ReplayTunableEvent) => void) | null =
     options?.onTunableChange ?? null;
+
+  const recorder = new InputRecorder();
+  const replayController = new ReplayPlaybackController();
 
   const appendRecentTransitions = (incoming: readonly StateTransitionLogEntry[]): void => {
     if (incoming.length === 0) {
@@ -182,6 +277,41 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
       merged.length > MAX_STORED_TRANSITIONS
         ? merged.slice(merged.length - MAX_STORED_TRANSITIONS)
         : merged;
+  };
+
+  const recordTunableIfRecording = (event: ReplayTunableEvent): void => {
+    if (recorder.getStatus().recording) {
+      recorder.recordTunableChange(event.frame, event.config);
+    }
+  };
+
+  const startReplayFromRecord = (record: ReplayRecord): ReplayPlaybackStatus => {
+    if (recorder.getStatus().recording) {
+      throw new Error('錄製進行中無法啟動重播，請先點擊「停止錄製」');
+    }
+    const resolved = resolveReplayInitialConfig(
+      record,
+      tunerState.defaultConfig,
+      tunerState.currentConfig,
+    );
+    const status = replayController.start({
+      record,
+      initialConfig: resolved.config,
+      world,
+    });
+    const initialReplayState = replayController.getState();
+    const initialReplayConfig = replayController.getActiveConfig();
+    if (initialReplayState !== null && initialReplayConfig !== null) {
+      state = initialReplayState;
+      tunerState = syncTunerStateConfig(tunerState, initialReplayConfig);
+      renderer = createRenderer(canvas, tunerState.currentConfig);
+      recentTransitions = [];
+      latch = createKeyboardLatch();
+      if (frameControl.paused) {
+        frameControl = resumeFrameControl(frameControl);
+      }
+    }
+    return status;
   };
 
   const overlay = createDebugOverlay(
@@ -199,18 +329,25 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
         frameControl = cycleFrameSpeedDivisor(frameControl);
       },
       onApplyTunable: (path: string, value: number) => {
+        if (replayController.isPlaying()) {
+          throw new Error('重播期間已鎖定即時調參，請先停止重播');
+        }
         const applied = applyTunableChange(tunerState, path, value, state.frame);
         tunerState = applied.state;
         if (applied.changed) {
           if (isRenderReloadRequiredPath(path)) {
             renderer = createRenderer(canvas, tunerState.currentConfig);
           }
+          recordTunableIfRecording(applied.event);
           if (onTunableChangeCallback !== null) {
             onTunableChangeCallback(applied.event);
           }
         }
       },
       onResetTunables: () => {
+        if (replayController.isPlaying()) {
+          throw new Error('重播期間已鎖定即時調參，請先停止重播');
+        }
         const prevConfig = tunerState.currentConfig;
         const resetResult = resetTunerToDefault(tunerState, state.frame);
         tunerState = resetResult.state;
@@ -218,6 +355,7 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
           if (didRenderConfigChange(prevConfig, tunerState.currentConfig)) {
             renderer = createRenderer(canvas, tunerState.currentConfig);
           }
+          recordTunableIfRecording(resetResult.event);
           if (onTunableChangeCallback !== null) {
             onTunableChangeCallback(resetResult.event);
           }
@@ -227,9 +365,67 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
     tunerState,
   );
 
+  // T-14：在除錯疊層預留的 recorderSlot 掛載錄製與重播操作面板
+  const recorderPanel = mountRecorderPanel(
+    overlay.recorderSlot,
+    {
+      onStartRecording: (seed: number) => {
+        if (replayController.isPlaying()) {
+          throw new Error('重播期間無法開始錄製，請先停止重播');
+        }
+        const safeSeed = assertSafeInteger(seed, 'recordingSeed');
+        if (replayController.getStatus().loaded) {
+          replayController.reset();
+        }
+        // 以專案預設設定、明確種子與出生點建立乾淨的 frame 0 起點，確保重播起點 100% 一致；
+        // 若開錄前已改過即時調參，則立即於 frame 0 寫入一筆調參事件，跨頁面重整亦可精準重播。
+        const baseConfig = tunerState.defaultConfig;
+        const freshState = createSimulation(baseConfig, world, safeSeed, defaultSpawn);
+        state = freshState;
+        recentTransitions = [];
+        latch = createKeyboardLatch();
+        renderer = createRenderer(canvas, tunerState.currentConfig);
+
+        recorder.start({
+          seed: safeSeed,
+          config: baseConfig,
+          spawn: defaultSpawn,
+          initialState: freshState,
+        });
+        if (tunerState.currentConfigHash !== tunerState.defaultConfigHash) {
+          recorder.recordTunableChange(0, tunerState.currentConfig);
+        }
+      },
+      onStopRecording: () => {
+        if (!recorder.getStatus().recording) {
+          return null;
+        }
+        return recorder.stop();
+      },
+      onStartReplayJson: (rawJson: string) => {
+        const parsedRecord = importReplayJson(rawJson);
+        return startReplayFromRecord(parsedRecord);
+      },
+      onReplayLastRecord: () => {
+        const last = recorder.getLastRecord();
+        if (last === null) {
+          throw new Error('尚未有可重播的錄製紀錄');
+        }
+        return startReplayFromRecord(last);
+      },
+      onStopReplay: () => {
+        replayController.stop();
+        latch = createKeyboardLatch();
+      },
+      getLastRecord: () => recorder.getLastRecord(),
+    },
+    DEFAULT_SEED,
+  );
+
   // 鍵盤事件：
-  // 1. 可編輯表單元素聚焦時絕不攔截任何按鍵（避免編輯調參數字誤觸遊戲或除錯快捷鍵）。
-  // 2. 先交給除錯快捷鍵（F1/`、F2、F3、F4），未攔截再交給遊戲鍵盤鎖存器（兩者按鍵零重疊）。
+  // 1. 可編輯表單元素聚焦時絕不攔截任何按鍵（避免編輯調參數字或貼上重播 JSON 誤觸遊戲／除錯鍵）。
+  // 2. 先交給除錯快捷鍵（F1/`、F2、F3、F4），未攔截再檢查是否處於重播鎖定。
+  // 3. 重播期間鎖住所有遊戲鍵盤輸入避免干擾重播；非重播時交給遊戲鍵盤鎖存器。
   document.addEventListener('keydown', (event) => {
     if (isEditableEventTarget(event.target)) {
       return;
@@ -237,11 +433,18 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
     if (overlay.handleKeyDown(event)) {
       return;
     }
+    if (replayController.isPlaying()) {
+      return;
+    }
     latch = handleKeyDown(latch, event);
   });
 
-  // keyup 一律釋放對應按住位元，避免切換焦點至調參輸入框時殘留卡鍵。
+  // keyup 一律釋放對應按住位元，避免切換焦點至輸入框時殘留卡鍵；重播中維持清空。
   document.addEventListener('keyup', (event) => {
+    if (replayController.isPlaying()) {
+      latch = createKeyboardLatch();
+      return;
+    }
     latch = handleKeyUp(latch, event);
   });
 
@@ -250,7 +453,7 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
     latch = createKeyboardLatch();
   });
 
-  // requestAnimationFrame 迴圈：時間差取整為整數微秒 → 播放控制器（固定 60Hz 累加器）→ 固定步 → 渲染 → 除錯疊層。
+  // requestAnimationFrame 迴圈：時間差取整為整數微秒 → 播放控制器（固定 60Hz 累加器）→ 固定步／重播步 → 渲染 → 除錯疊層。
   let lastTimestampUs: number | null = null;
 
   const tick = (timestamp: number): void => {
@@ -258,26 +461,64 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
     if (lastTimestampUs !== null) {
       const rawDeltaUs = assertSafeInteger(safeTimestampUs - lastTimestampUs, 'deltaUs');
       const deltaUs = rawDeltaUs < 0 ? 0 : rawDeltaUs;
-      const advanced = advanceOneFrame(
-        state,
-        frameControl,
-        deltaUs,
-        tunerState.currentConfig,
-        world,
-        latch,
-      );
-      state = advanced.state;
-      frameControl = advanced.frameControl;
-      latch = advanced.latch;
-      appendRecentTransitions(advanced.transitions);
+
+      if (replayController.isPlaying()) {
+        const replayAdv = advanceReplayOneFrame(replayController, frameControl, deltaUs);
+        frameControl = replayAdv.frameControl;
+        if (replayAdv.lastStep !== null) {
+          state = replayAdv.lastStep.state;
+          appendRecentTransitions(replayAdv.transitions);
+          if (replayAdv.configChanged && replayAdv.latestConfig !== null) {
+            const prevCfg = tunerState.currentConfig;
+            tunerState = syncTunerStateConfig(tunerState, replayAdv.latestConfig);
+            if (didRenderConfigChange(prevCfg, replayAdv.latestConfig)) {
+              renderer = createRenderer(canvas, replayAdv.latestConfig);
+            }
+          }
+          if (replayAdv.lastStep.completed) {
+            latch = createKeyboardLatch();
+          }
+        }
+      } else {
+        const advanced = advanceOneFrame(
+          state,
+          frameControl,
+          deltaUs,
+          tunerState.currentConfig,
+          world,
+          latch,
+          {
+            onStepExecuted: (mask, nextState) => {
+              if (recorder.getStatus().recording) {
+                recorder.recordFrame(mask, nextState);
+              }
+            },
+          },
+        );
+        state = advanced.state;
+        frameControl = advanced.frameControl;
+        latch = advanced.latch;
+        appendRecentTransitions(advanced.transitions);
+      }
     }
     lastTimestampUs = safeTimestampUs;
 
     // 渲染：只讀 state 與 world，不回寫（GDD 第 9.1 節）。
     renderer.draw(state, world);
 
-    // 除錯疊層：只讀狀態快照，收合時僅更新右上角輕量徽章（GDD 第 9.4 節）。
-    overlay.update(state, frameControl, tunerState, recentTransitions);
+    // 除錯疊層與錄播面板：只讀狀態快照，收合時僅更新右上角輕量徽章（GDD 第 9.4 節）。
+    const recorderStatus = recorder.getStatus();
+    const replayStatus = replayController.getStatus();
+    const extraBadgeText = recorderStatus.recording
+      ? `● REC ${recorderStatus.frameCount}F`
+      : replayStatus.active
+        ? `▶ REPLAY ${replayStatus.currentFrame}/${replayStatus.totalFrames}F [${replayStatus.hashStatus}]`
+        : null;
+
+    overlay.update(state, frameControl, tunerState, recentTransitions, extraBadgeText);
+    if (overlay.isOpen()) {
+      recorderPanel.update(recorderStatus, replayStatus, recorder.getLastRecord());
+    }
 
     requestAnimationFrame(tick);
   };
@@ -286,6 +527,8 @@ export function startGame(options?: StartGameOptions): WhiteboxRuntimeHandle {
 
   return {
     overlay,
+    recorder,
+    replayController,
     setOnTunableChange(callback: ((event: ReplayTunableEvent) => void) | null): void {
       onTunableChangeCallback = callback;
     },

@@ -9,6 +9,7 @@ import { fixedToPx } from '../render/canvas';
 import { BOSS_MOVE_LABELS, BOSS_PHASE_LABELS } from '../render/scene';
 import { formatStateTransitionLine, type StateTransitionLogEntry } from '../sim/log';
 import type { MarkerSlot } from '../sim/marker';
+import { INITIAL_HASH_MISMATCH_INDEX, type ReplayRecord } from '../sim/replay';
 import type { SimState } from '../sim/state';
 import { selectSwapTargetMarkerBySlot } from '../sim/swap';
 import {
@@ -18,6 +19,13 @@ import {
   type FrameControlState,
   type SpeedDivisor,
 } from './frame-control';
+import {
+  copyReplayJsonToClipboard,
+  downloadReplayJson,
+  type RecorderStatus,
+  type ReplayHashStatus,
+  type ReplayPlaybackStatus,
+} from './recorder';
 import {
   copyTunablesJsonToClipboard,
   downloadTunablesJson,
@@ -137,9 +145,80 @@ export interface DebugOverlayHandle {
     frameControl: FrameControlState,
     tuner: TunerState,
     recentTransitions: readonly StateTransitionLogEntry[],
+    extraBadgeText?: string | null,
   ): void;
   /** 銷毀 DOM 與事件監聽（供測試或重置清理）。 */
   destroy(): void;
+}
+
+/** T-14 錄製與重播面板回呼介面（由 src/main.ts 注入）。 */
+export interface RecorderPanelCallbacks {
+  readonly onStartRecording: (seed: number) => void;
+  readonly onStopRecording: () => ReplayRecord | null;
+  readonly onStartReplayJson: (rawJson: string) => ReplayPlaybackStatus;
+  readonly onReplayLastRecord: () => ReplayPlaybackStatus;
+  readonly onStopReplay: () => void;
+  readonly getLastRecord: () => ReplayRecord | null;
+}
+
+/** T-14 錄製與重播面板控制柄。 */
+export interface RecorderPanelHandle {
+  update(
+    recorderStatus: RecorderStatus,
+    replayStatus: ReplayPlaybackStatus,
+    lastRecord: ReplayRecord | null,
+  ): void;
+  destroy(): void;
+}
+
+/** 逐幀雜湊比對 UI 顯示摘要（純函式推導，供 DOM 面板與單元測試共用）。 */
+export interface ReplayHashDisplaySummary {
+  readonly badge: ReplayHashStatus;
+  readonly detailText: string;
+}
+
+/** 依 ReplayPlaybackStatus 格式化逐幀雜湊比對狀態文字（IDLE / MATCH / MISMATCH）。 */
+export function formatReplayHashSummary(
+  status: ReplayPlaybackStatus,
+): ReplayHashDisplaySummary {
+  if (status.hashStatus === 'MISMATCH') {
+    const progress = `已比對 ${status.checkedFrames} / ${status.expectedFrames} 幀`;
+    const mismatch = status.firstMismatch;
+    if (mismatch === null) {
+      return {
+        badge: 'MISMATCH',
+        detailText: `MISMATCH（${progress}｜偵測到 ${status.mismatchCount} 處不一致）`,
+      };
+    }
+    const frameLabel =
+      mismatch.frameIndex === INITIAL_HASH_MISMATCH_INDEX
+        ? '起始狀態 initialHash'
+        : `第 ${mismatch.frameIndex} 幀`;
+    return {
+      badge: 'MISMATCH',
+      detailText: `MISMATCH（${progress}｜首個不一致：${frameLabel}｜預期 ${mismatch.expectedHash} ≠ 實際 ${mismatch.actualHash}）`,
+    };
+  }
+
+  if (status.hashStatus === 'MATCH') {
+    const progress = `已比對 ${status.checkedFrames} / ${status.expectedFrames} 幀`;
+    const suffix = status.completed ? '・全部一致' : '';
+    return {
+      badge: 'MATCH',
+      detailText: `MATCH（${progress}${suffix}）`,
+    };
+  }
+
+  if (status.loaded && !status.hasExpectedHashes) {
+    return {
+      badge: 'IDLE',
+      detailText: 'IDLE（此紀錄未附預期雜湊，僅重播畫面）',
+    };
+  }
+  return {
+    badge: 'IDLE',
+    detailText: 'IDLE（尚未啟動重播）',
+  };
 }
 
 /**
@@ -476,6 +555,94 @@ function ensureOverlayStyles(): void {
     .dbg-btn-warn:hover {
       background: #9a3412;
     }
+    .dbg-btn-danger {
+      background: #991b1b;
+      border-color: #f87171;
+      color: #fef2f2;
+    }
+    .dbg-btn-danger:hover {
+      background: #b91c1c;
+    }
+    .dbg-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .dbg-rec-seed-row {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 8px;
+      align-items: center;
+    }
+    .dbg-replay-textarea {
+      width: 100%;
+      min-height: 58px;
+      max-height: 140px;
+      resize: vertical;
+      box-sizing: border-box;
+      padding: 5px 6px;
+      border-radius: 4px;
+      border: 1px solid #475569;
+      background: #0b1120;
+      color: #e2e8f0;
+      font: inherit;
+      font-size: 11px;
+    }
+    .dbg-replay-textarea:focus {
+      outline: none;
+      border-color: #38bdf8;
+    }
+    .dbg-hash-box {
+      padding: 6px 8px;
+      border-radius: 4px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .dbg-hash-box.match {
+      border-color: #22c55e;
+      background: rgba(34, 197, 94, 0.10);
+    }
+    .dbg-hash-box.mismatch {
+      border-color: #ef4444;
+      background: rgba(239, 68, 68, 0.14);
+    }
+    .dbg-hash-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .dbg-hash-badge {
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+    .dbg-hash-badge.idle {
+      background: #1e293b;
+      border: 1px solid #64748b;
+      color: #cbd5e1;
+    }
+    .dbg-hash-badge.match {
+      background: #14532d;
+      border: 1px solid #4ade80;
+      color: #bbf7d0;
+    }
+    .dbg-hash-badge.mismatch {
+      background: #7f1d1d;
+      border: 1px solid #f87171;
+      color: #fecaca;
+    }
+    .dbg-hash-detail {
+      font-size: 11px;
+      color: #e2e8f0;
+      word-break: break-all;
+    }
+    .dbg-v-green { color: #86efac; }
+    .dbg-v-red { color: #fca5a5; }
     .dbg-kv-grid {
       display: grid;
       grid-template-columns: auto 1fr;
@@ -668,7 +835,7 @@ export function createDebugOverlay(
   // 2a. Header
   const header = createEl('div', 'dbg-header');
   const headerTop = createEl('div', 'dbg-header-top');
-  const titleEl = createEl('span', 'dbg-title', '白盒除錯疊層（T-13）');
+  const titleEl = createEl('span', 'dbg-title', '白盒除錯疊層（T-13／T-14）');
   const hashEl = createEl('span', 'dbg-hash', `hash: ${initialTuner.currentConfigHash}`);
   headerTop.appendChild(titleEl);
   headerTop.appendChild(hashEl);
@@ -909,8 +1076,13 @@ export function createDebugOverlay(
   });
 
   resetTunablesBtn.addEventListener('click', () => {
-    callbacks.onResetTunables();
-    setTunerStatus('已重置為預設設定（config/tunables.json）', 'ok');
+    try {
+      callbacks.onResetTunables();
+      setTunerStatus('已重置為預設設定（config/tunables.json）', 'ok');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setTunerStatus(`重置失敗：${msg}`, 'err');
+    }
     resetTunablesBtn.blur();
   });
 
@@ -1029,16 +1201,24 @@ export function createDebugOverlay(
       frameControl: FrameControlState,
       tuner: TunerState,
       recentTransitions: readonly StateTransitionLogEntry[],
+      extraBadgeText?: string | null,
     ): void {
       latestTuner = tuner;
 
-      // 收合時仍維持極輕量的暫停／慢動作提醒徽章，絕不遮擋畫布
-      const showCollapsedBadge = frameControl.paused || frameControl.speedDivisor !== 1;
+      // 收合時仍維持極輕量的暫停／慢動作／錄播提醒徽章，絕不遮擋畫布
+      const badgeParts: string[] = [];
+      if (extraBadgeText !== undefined && extraBadgeText !== null && extraBadgeText.length > 0) {
+        badgeParts.push(extraBadgeText);
+      }
+      if (frameControl.paused) {
+        badgeParts.push(`⏸ 暫停 F${state.frame}`);
+      } else if (frameControl.speedDivisor !== 1) {
+        badgeParts.push(`🐢 ${formatSpeedLabel(frameControl.speedDivisor)} F${state.frame}`);
+      }
+      const showCollapsedBadge = badgeParts.length > 0;
       collapsedBadge.hidden = !showCollapsedBadge;
       if (showCollapsedBadge) {
-        collapsedBadge.textContent = frameControl.paused
-          ? `⏸ 暫停 F${state.frame}`
-          : `🐢 ${formatSpeedLabel(frameControl.speedDivisor)} F${state.frame}`;
+        collapsedBadge.textContent = badgeParts.join('｜');
       }
 
       if (tuner.currentConfigHash !== lastConfigHashSynced) {
@@ -1092,6 +1272,365 @@ export function createDebugOverlay(
       if (root.parentElement !== null) {
         root.parentElement.removeChild(root);
       }
+    },
+  };
+}
+
+/**
+ * 將 T-14 錄製與重播操作介面掛載至除錯疊層預留之 recorderSlot（不遮擋 1200×600 畫布）。
+ * 僅做 UI 顯示與事件接線，嚴格唯讀狀態、絕不修改模擬規則。
+ */
+export function mountRecorderPanel(
+  slot: HTMLElement,
+  callbacks: RecorderPanelCallbacks,
+  initialSeed: number,
+): RecorderPanelHandle {
+  ensureOverlayStyles();
+
+  // 清空插槽舊內容避免重複掛載
+  slot.textContent = '';
+
+  const titleRow = createEl('div', 'dbg-section-title');
+  titleRow.appendChild(createEl('span', undefined, '錄製與重播（T-14）'));
+  const modeLabelEl = createEl('span', 'dbg-v-muted', '待機');
+  titleRow.appendChild(modeLabelEl);
+  slot.appendChild(titleRow);
+
+  // 1. 種子設定
+  const seedRow = createEl('div', 'dbg-rec-seed-row');
+  const seedLabel = createEl('label', 'dbg-k', '錄製種子 (seed)');
+  const seedInputId = 'dbg-recorder-seed-input';
+  seedLabel.htmlFor = seedInputId;
+  const seedInput = createEl('input', 'dbg-tuner-input');
+  seedInput.id = seedInputId;
+  seedInput.type = 'number';
+  seedInput.step = '1';
+  seedInput.value = String(initialSeed);
+  seedRow.appendChild(seedLabel);
+  seedRow.appendChild(seedInput);
+  slot.appendChild(seedRow);
+
+  // 2. 錄製與匯出按鈕列
+  const recBtnRow = createEl('div', 'dbg-btn-row');
+  const recordToggleBtn = createEl('button', 'dbg-btn dbg-btn-primary', '開始錄製');
+  recordToggleBtn.type = 'button';
+  const downloadReplayBtn = createEl('button', 'dbg-btn', '匯出下載 JSON');
+  downloadReplayBtn.type = 'button';
+  downloadReplayBtn.disabled = true;
+  const copyReplayBtn = createEl('button', 'dbg-btn', '複製 JSON');
+  copyReplayBtn.type = 'button';
+  copyReplayBtn.disabled = true;
+  recBtnRow.appendChild(recordToggleBtn);
+  recBtnRow.appendChild(downloadReplayBtn);
+  recBtnRow.appendChild(copyReplayBtn);
+  slot.appendChild(recBtnRow);
+
+  // 3. 錄製進度資訊
+  const recKv = createEl('div', 'dbg-kv-grid');
+  recKv.appendChild(createEl('span', 'dbg-k', '錄製進度'));
+  const recSummaryEl = createEl('span', 'dbg-v', '尚未錄製');
+  recKv.appendChild(recSummaryEl);
+  slot.appendChild(recKv);
+
+  // 4. 載入錄製 JSON 與重播控制
+  const replayBtnRow = createEl('div', 'dbg-btn-row');
+  const fileInput = createEl('input');
+  fileInput.type = 'file';
+  fileInput.accept = '.json,application/json';
+  fileInput.hidden = true;
+  const pickFileBtn = createEl('button', 'dbg-btn', '選擇 .json 檔重播');
+  pickFileBtn.type = 'button';
+  const replayLastBtn = createEl('button', 'dbg-btn', '重播最近錄製');
+  replayLastBtn.type = 'button';
+  replayLastBtn.disabled = true;
+  const stopReplayBtn = createEl('button', 'dbg-btn dbg-btn-warn', '停止重播');
+  stopReplayBtn.type = 'button';
+  stopReplayBtn.disabled = true;
+  replayBtnRow.appendChild(fileInput);
+  replayBtnRow.appendChild(pickFileBtn);
+  replayBtnRow.appendChild(replayLastBtn);
+  replayBtnRow.appendChild(stopReplayBtn);
+  slot.appendChild(replayBtnRow);
+
+  const pasteArea = createEl('textarea', 'dbg-replay-textarea');
+  pasteArea.placeholder = '或於此貼上錄製 JSON 文字，再點擊下方按鈕啟動重播…';
+  pasteArea.spellcheck = false;
+  slot.appendChild(pasteArea);
+
+  const pasteBtnRow = createEl('div', 'dbg-btn-row');
+  const loadPasteBtn = createEl('button', 'dbg-btn dbg-btn-primary', '載入貼上 JSON 並重播');
+  loadPasteBtn.type = 'button';
+  const clearPasteBtn = createEl('button', 'dbg-btn', '清空文字區');
+  clearPasteBtn.type = 'button';
+  pasteBtnRow.appendChild(loadPasteBtn);
+  pasteBtnRow.appendChild(clearPasteBtn);
+  slot.appendChild(pasteBtnRow);
+
+  // 5. 重播進度與逐幀雜湊比對狀態
+  const replayKv = createEl('div', 'dbg-kv-grid');
+  replayKv.appendChild(createEl('span', 'dbg-k', '重播進度'));
+  const replayProgressEl = createEl('span', 'dbg-v', '待機（0 / 0 F）');
+  replayKv.appendChild(replayProgressEl);
+  slot.appendChild(replayKv);
+
+  const hashBox = createEl('div', 'dbg-hash-box');
+  const hashHead = createEl('div', 'dbg-hash-head');
+  hashHead.appendChild(createEl('span', 'dbg-k', '逐幀雜湊比對'));
+  const hashBadgeEl = createEl('span', 'dbg-hash-badge idle', 'IDLE');
+  hashHead.appendChild(hashBadgeEl);
+  const hashDetailEl = createEl('div', 'dbg-hash-detail', 'IDLE（尚未啟動重播）');
+  hashBox.appendChild(hashHead);
+  hashBox.appendChild(hashDetailEl);
+  slot.appendChild(hashBox);
+
+  // 6. 操作訊息欄
+  const msgEl = createEl(
+    'div',
+    'dbg-tuner-status',
+    '按「開始錄製」將以指定種子從重置起點錄製輸入與調參事件。',
+  );
+  slot.appendChild(msgEl);
+
+  const setMessage = (text: string, kind: 'normal' | 'ok' | 'err' = 'normal'): void => {
+    msgEl.textContent = text;
+    msgEl.className =
+      kind === 'ok'
+        ? 'dbg-tuner-status ok'
+        : kind === 'err'
+          ? 'dbg-tuner-status err'
+          : 'dbg-tuner-status';
+  };
+
+  let latestRecording = false;
+  let latestSeed = initialSeed;
+
+  const parseSeedInput = (): number | null => {
+    const raw = seedInput.value.trim();
+    if (!STRICT_INT_PATTERN.test(raw)) {
+      seedInput.value = String(latestSeed);
+      setMessage(`無效種子「${raw}」：僅接受安全整數。`, 'err');
+      return null;
+    }
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed)) {
+      seedInput.value = String(latestSeed);
+      setMessage(`種子超出安全整數範圍：${raw}`, 'err');
+      return null;
+    }
+    latestSeed = parsed;
+    return parsed;
+  };
+
+  const triggerReplayFromJsonText = (rawText: string, sourceLabel: string): void => {
+    const trimmed = rawText.trim();
+    if (trimmed.length === 0) {
+      setMessage(`請先提供有效的錄製 JSON（${sourceLabel}為空）。`, 'err');
+      return;
+    }
+    try {
+      const status = callbacks.onStartReplayJson(trimmed);
+      setMessage(
+        `已從${sourceLabel}啟動重播：共 ${status.totalFrames} 幀（seed ${status.seed ?? '-'}，調參 ${status.totalTunableCount} 筆），重播期間已鎖定鍵盤。`,
+        'ok',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setMessage(`載入重播失敗：${msg}`, 'err');
+    }
+  };
+
+  // 綁定互動事件
+  recordToggleBtn.addEventListener('click', () => {
+    try {
+      if (!latestRecording) {
+        const seed = parseSeedInput();
+        if (seed === null) {
+          recordToggleBtn.blur();
+          return;
+        }
+        callbacks.onStartRecording(seed);
+        setMessage(`已自重置起點開始錄製（seed: ${seed}），操作與調參事件將即時寫入。`, 'ok');
+      } else {
+        const record = callbacks.onStopRecording();
+        if (record !== null) {
+          setMessage(
+            `已停止錄製：共 ${record.inputs.length} 幀、${record.tunableEvents.length} 筆調參事件，可匯出 JSON 或直接重播。`,
+            'ok',
+          );
+        } else {
+          setMessage('錄製已停止。', 'normal');
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setMessage(`錄製操作失敗：${msg}`, 'err');
+    }
+    recordToggleBtn.blur();
+  });
+
+  downloadReplayBtn.addEventListener('click', () => {
+    const record = callbacks.getLastRecord();
+    if (record === null) {
+      setMessage('尚無可匯出的錄製紀錄，請先完成一次錄製。', 'err');
+      downloadReplayBtn.blur();
+      return;
+    }
+    try {
+      const filename = downloadReplayJson(record);
+      setMessage(`已下載 ${filename}（${record.inputs.length} 幀・LF 換行）。`, 'ok');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setMessage(`匯出下載失敗：${msg}`, 'err');
+    }
+    downloadReplayBtn.blur();
+  });
+
+  copyReplayBtn.addEventListener('click', () => {
+    const record = callbacks.getLastRecord();
+    if (record === null) {
+      setMessage('尚無可複製的錄製紀錄，請先完成一次錄製。', 'err');
+      copyReplayBtn.blur();
+      return;
+    }
+    void copyReplayJsonToClipboard(record).then((ok) => {
+      if (ok) {
+        setMessage(`已複製錄製 JSON 至剪貼簿（${record.inputs.length} 幀・LF 換行）。`, 'ok');
+      } else {
+        setMessage('瀏覽器不支援剪貼簿寫入，請改用「匯出下載 JSON」。', 'err');
+      }
+    });
+    copyReplayBtn.blur();
+  });
+
+  pickFileBtn.addEventListener('click', () => {
+    fileInput.click();
+    pickFileBtn.blur();
+  });
+
+  fileInput.addEventListener('change', () => {
+    const selected = fileInput.files?.[0];
+    fileInput.value = '';
+    if (selected === undefined) {
+      return;
+    }
+    void selected
+      .text()
+      .then((content) => {
+        triggerReplayFromJsonText(content, `檔案 ${selected.name}`);
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        setMessage(`讀取檔案失敗：${msg}`, 'err');
+      });
+  });
+
+  loadPasteBtn.addEventListener('click', () => {
+    triggerReplayFromJsonText(pasteArea.value, '貼上區');
+    loadPasteBtn.blur();
+  });
+
+  clearPasteBtn.addEventListener('click', () => {
+    pasteArea.value = '';
+    setMessage('已清空貼上區。', 'normal');
+    clearPasteBtn.blur();
+  });
+
+  replayLastBtn.addEventListener('click', () => {
+    try {
+      const status = callbacks.onReplayLastRecord();
+      setMessage(
+        `已啟動最近錄製重播：共 ${status.totalFrames} 幀（seed ${status.seed ?? '-'}），重播期間已鎖定鍵盤。`,
+        'ok',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setMessage(`重播最近錄製失敗：${msg}`, 'err');
+    }
+    replayLastBtn.blur();
+  });
+
+  stopReplayBtn.addEventListener('click', () => {
+    callbacks.onStopReplay();
+    setMessage('已停止重播並恢復鍵盤操作。', 'normal');
+    stopReplayBtn.blur();
+  });
+
+  return {
+    update(
+      recorderStatus: RecorderStatus,
+      replayStatus: ReplayPlaybackStatus,
+      lastRecord: ReplayRecord | null,
+    ): void {
+      latestRecording = recorderStatus.recording;
+      const isReplaying = replayStatus.active;
+      const hasLastRecord = lastRecord !== null;
+
+      // 標題模式標籤
+      if (recorderStatus.recording) {
+        modeLabelEl.textContent = '● 錄製中';
+        modeLabelEl.className = 'dbg-v-red';
+      } else if (isReplaying) {
+        modeLabelEl.textContent = '▶ 重播中';
+        modeLabelEl.className = 'dbg-v-cyan';
+      } else if (replayStatus.completed && replayStatus.loaded) {
+        modeLabelEl.textContent = '✓ 重播完成';
+        modeLabelEl.className = 'dbg-v-green';
+      } else {
+        modeLabelEl.textContent = '待機';
+        modeLabelEl.className = 'dbg-v-muted';
+      }
+
+      // 控制項鎖定狀態
+      seedInput.disabled = recorderStatus.recording || isReplaying;
+      recordToggleBtn.disabled = isReplaying;
+      recordToggleBtn.textContent = recorderStatus.recording ? '停止錄製' : '開始錄製';
+      recordToggleBtn.className = recorderStatus.recording
+        ? 'dbg-btn dbg-btn-danger'
+        : 'dbg-btn dbg-btn-primary';
+
+      downloadReplayBtn.disabled = recorderStatus.recording || !hasLastRecord;
+      copyReplayBtn.disabled = recorderStatus.recording || !hasLastRecord;
+      pickFileBtn.disabled = recorderStatus.recording;
+      loadPasteBtn.disabled = recorderStatus.recording;
+      replayLastBtn.disabled = recorderStatus.recording || !hasLastRecord;
+      stopReplayBtn.disabled = !isReplaying;
+
+      // 錄製進度摘要
+      if (recorderStatus.recording) {
+        recSummaryEl.textContent = `錄製中：${recorderStatus.frameCount} F｜調參事件 ${recorderStatus.tunableEventCount} 筆｜seed ${recorderStatus.seed ?? '-'}`;
+      } else if (lastRecord !== null) {
+        recSummaryEl.textContent = `最近紀錄：${lastRecord.inputs.length} F｜調參事件 ${lastRecord.tunableEvents.length} 筆｜seed ${lastRecord.seed}`;
+      } else {
+        recSummaryEl.textContent = '尚未錄製';
+      }
+
+      // 重播進度摘要
+      if (isReplaying) {
+        replayProgressEl.textContent = `${replayStatus.currentFrame} / ${replayStatus.totalFrames} F｜調參 ${replayStatus.appliedTunableCount}/${replayStatus.totalTunableCount}（鍵盤已鎖定）`;
+      } else if (replayStatus.loaded && replayStatus.completed) {
+        replayProgressEl.textContent = `已完成 ${replayStatus.currentFrame} / ${replayStatus.totalFrames} F｜調參 ${replayStatus.appliedTunableCount}/${replayStatus.totalTunableCount}`;
+      } else if (replayStatus.loaded) {
+        replayProgressEl.textContent = `已停止於 ${replayStatus.currentFrame} / ${replayStatus.totalFrames} F`;
+      } else {
+        replayProgressEl.textContent = '待機（0 / 0 F）';
+      }
+
+      // 逐幀雜湊比對狀態（IDLE / MATCH / MISMATCH）
+      const hashSummary = formatReplayHashSummary(replayStatus);
+      hashBadgeEl.textContent = hashSummary.badge;
+      const badgeClass =
+        hashSummary.badge === 'MATCH'
+          ? 'match'
+          : hashSummary.badge === 'MISMATCH'
+            ? 'mismatch'
+            : 'idle';
+      hashBadgeEl.className = `dbg-hash-badge ${badgeClass}`;
+      hashBox.className = `dbg-hash-box ${badgeClass}`;
+      hashDetailEl.textContent = hashSummary.detailText;
+    },
+
+    destroy(): void {
+      slot.textContent = '';
     },
   };
 }
