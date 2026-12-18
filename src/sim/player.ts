@@ -1,5 +1,5 @@
 // src/sim/player.ts｜玩家基礎平台移動、三段平 A、同鍵雙模衝刺與受擊硬直／死亡行為。
-// 規格依據：GDD v0.9 第 2.1、2.2、3、8、9.2、10.1、10.2、10.3、10.4、10.6 節。
+// 規格依據：GDD v0.10 第 2.1、2.2、3、8、9.2、10.1、10.2、10.3、10.4、10.6 節（v0.10：平 A 全速邊走邊跳、起手／判定中鎖朝向）。
 // 全程純整數定點運算（1px = 256 單位），零浮點數，所有遊戲數值皆從 TunablesConfig 讀取。
 
 import {
@@ -219,6 +219,93 @@ export function resolveBasicMoveState(player: PlayerState): PlayerStateKind {
   return player.vx !== 0 ? 'Run' : 'Idle';
 }
 
+/** 緩衝跳躍（地面跳／土狼跳／蹬牆跳）套用結果；不含主狀態轉換，由呼叫端決定是否轉為 Air。 */
+interface BufferedJumpResult {
+  readonly player: PlayerState;
+  readonly inputBuffer: InputBufferState;
+  readonly kind: 'jump' | 'coyote_jump' | 'wall_jump';
+}
+
+/**
+ * 嘗試消費緩衝中的跳躍（GDD 第 10.1 節）：地面或土狼時間內起跳優先，否則空中貼牆蹬牆跳。
+ * - turnFacingOnWallJump：蹬牆跳是否把朝向改為遠離牆面（Idle／Run／Air 與平 A 後搖為 true；
+ *   平 A 起手／判定中為 false，朝向維持鎖定，GDD v0.10 第 10.2 節）。
+ * 不轉換主狀態、不記錄事件；無跳躍緩衝或無法起跳時回傳 null。純函式。
+ */
+function tryApplyBufferedJump(
+  player: PlayerState,
+  inputBuffer: InputBufferState,
+  turnFacingOnWallJump: boolean,
+  config: TunablesConfig,
+): BufferedJumpResult | null {
+  if (!hasBufferedAction(inputBuffer, 'jump')) {
+    return null;
+  }
+  const moveConfig = config.player.move;
+
+  // 地面跳或土狼時間內起跳（優先於蹬牆跳）
+  if (player.onGround || player.coyoteFrames > 0) {
+    const consumed = consumeInputBuffer(inputBuffer, 'jump');
+    const isCoyoteJump = !player.onGround;
+    return {
+      player: {
+        ...player,
+        vy: assertSafeInteger(moveConfig.jumpVelocity, 'move.jumpVelocity'),
+        onGround: false,
+        coyoteFrames: 0,
+        jumpCutApplied: false,
+      },
+      inputBuffer: consumed.buffer,
+      kind: isCoyoteJump ? 'coyote_jump' : 'jump',
+    };
+  }
+
+  // 空中貼牆蹬牆跳
+  if (player.onWallLeft || player.onWallRight) {
+    const consumed = consumeInputBuffer(inputBuffer, 'jump');
+    const wallDir = resolveWallDir(player);
+    const awayDir: Facing = wallDir === -1 ? 1 : -1;
+    const lockFrames = assertSafeInteger(
+      moveConfig.wallJumpInputLockFrames,
+      'move.wallJumpInputLockFrames',
+    );
+    const lockDir: AxisValue = lockFrames > 0 ? wallDir : 0;
+    return {
+      player: {
+        ...player,
+        vx: mulInt(awayDir, moveConfig.wallJumpHorizontalVelocity),
+        vy: assertSafeInteger(
+          moveConfig.wallJumpVerticalVelocity,
+          'move.wallJumpVerticalVelocity',
+        ),
+        facing: turnFacingOnWallJump ? awayDir : player.facing,
+        onGround: false,
+        coyoteFrames: 0,
+        jumpCutApplied: false,
+        wallJumpLockFrames: lockFrames,
+        wallJumpLockDir: lockDir,
+      },
+      inputBuffer: consumed.buffer,
+      kind: 'wall_jump',
+    };
+  }
+
+  return null;
+}
+
+/** 依平 A 期間的起跳結果產生本幀移動旗標（未起跳時為空旗標）。 */
+function meleeJumpFlags(jump: BufferedJumpResult | null): PlayerFrameMoveFlags {
+  if (jump === null) {
+    return NO_PLAYER_FRAME_MOVE_FLAGS;
+  }
+  return {
+    justJumped: true,
+    justWallJumped: jump.kind === 'wall_jump',
+    justEndedDash: false,
+    justEndedSwap: false,
+  };
+}
+
 /** 複製玩家狀態（確保巢狀物件與陣列欄位完全獨立）。 */
 function clonePlayer(player: PlayerState): PlayerState {
   return {
@@ -245,6 +332,7 @@ function clonePlayer(player: PlayerState): PlayerState {
  * - HurtStun：硬直幀數未滿前鎖定全部動作（不消耗緩衝）；滿 config.damage.hurtStunFrames 時若緩衝含有效換位且滿足條件則直接發動換位，否則轉回 Idle／Run／Air 並允許同幀消費其他緩衝。
  * - IDash／NormalDash：依啟動／持續／後搖階段推進；期間可被換位取消（起算冷卻、保留衝刺速度與獨立無敵幀）；滿總幀數時截斷速度、起算冷卻並恢復可操作。
  * - MeleeAttack：依起手／判定中／後搖階段推進；起手／判定中不可被換位取消（只進 6F 緩衝）；後搖期間可被換位取消、衝刺取消或預約接續下一段連段；滿總幀數時接續下一段或退出重置連段。
+ *   全階段皆可消費跳躍緩衝（地面跳／土狼跳／蹬牆跳），主狀態維持 MeleeAttack（v0.10）。
  * - PlaceMarker：按下當幀已生成紀錄點，之後進行 15F 後搖；後搖期間可被換位或衝刺取消；滿後搖幀數時退出並允許同幀消費緩衝。
  * - Idle／Run／Air：依緩衝消費換位、衝刺、跳躍（地面跳／土狼跳／蹬牆跳）、平 A，以及獨立按鍵於地面非 Hazard 區放置紀錄點。
  * 純函式，不修改傳入物件。
@@ -516,14 +604,16 @@ export function stepPlayerStateMachine(
         if (chained.event !== null) {
           events.push(chained.event);
         }
+        // 接段當幀若緩衝中有跳躍，照常起跳（主狀態維持 MeleeAttack；新一段起手鎖定朝向）
+        const chainJump = tryApplyBufferedJump(chained.player, currentBuffer, false, config);
         return {
-          player: chained.player,
-          inputBuffer: currentBuffer,
+          player: chainJump !== null ? chainJump.player : chained.player,
+          inputBuffer: chainJump !== null ? chainJump.inputBuffer : currentBuffer,
           nextAttackInstanceId: chained.nextAttackInstanceId,
           markers: currentMarkers,
           nextMarkerId: currentNextMarkerId,
           events,
-          flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+          flags: meleeJumpFlags(chainJump),
         };
       }
 
@@ -622,6 +712,20 @@ export function stepPlayerStateMachine(
         }
       }
 
+      // 平 A 全階段（起手／判定中／後搖）皆可照常起跳（地面跳／土狼跳／蹬牆跳），
+      // 主狀態維持 MeleeAttack 直到該段自然結束或被取消（GDD v0.10 第 2.1、10.2 節）。
+      // 同幀優先序沿用 換位 > 衝刺 > 跳 > 平 A；起手／判定中的換位與衝刺仍只留在緩衝。
+      const meleeJump = tryApplyBufferedJump(
+        currentPlayer,
+        currentBuffer,
+        nextPhase === 'recovery',
+        config,
+      );
+      if (meleeJump !== null) {
+        currentPlayer = meleeJump.player;
+        currentBuffer = meleeJump.inputBuffer;
+      }
+
       return {
         player: currentPlayer,
         inputBuffer: currentBuffer,
@@ -629,7 +733,7 @@ export function stepPlayerStateMachine(
         markers: currentMarkers,
         nextMarkerId: currentNextMarkerId,
         events,
-        flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+        flags: meleeJumpFlags(meleeJump),
       };
     }
   }
@@ -787,89 +891,30 @@ export function stepPlayerStateMachine(
   }
 
   // 4b. 跳躍緩衝（地面跳、土狼跳與蹬牆跳）
-  if (hasBufferedAction(currentBuffer, 'jump')) {
-    const moveConfig = config.player.move;
-
-    // 地面跳或土狼時間內起跳（優先於蹬牆跳）
-    if (currentPlayer.onGround || currentPlayer.coyoteFrames > 0) {
-      const consumed = consumeInputBuffer(currentBuffer, 'jump');
-      const isCoyoteJump = !currentPlayer.onGround;
-      const reason = isCoyoteJump ? 'coyote_jump' : 'jump';
-      const jumpedPlayer: PlayerState = {
-        ...currentPlayer,
-        vy: assertSafeInteger(moveConfig.jumpVelocity, 'move.jumpVelocity'),
-        onGround: false,
-        coyoteFrames: 0,
-        jumpCutApplied: false,
-      };
-      const transition = transitionPlayerState(jumpedPlayer, 'Air', frame, reason, {
-        allowSameState: isCoyoteJump,
-      });
-      if (transition.event !== null) {
-        events.push(transition.event);
-      }
-      return {
-        player: transition.player,
-        inputBuffer: consumed.buffer,
-        nextAttackInstanceId: currentNextAttackId,
-        markers: currentMarkers,
-        nextMarkerId: currentNextMarkerId,
-        events,
-        flags: {
-          justJumped: true,
-          justWallJumped: false,
-          justEndedDash,
-          justEndedSwap: false,
-        },
-      };
+  // 地面跳或土狼時間內起跳優先於空中貼牆蹬牆跳（GDD 第 10.1 節）
+  const basicJump = tryApplyBufferedJump(currentPlayer, currentBuffer, true, config);
+  if (basicJump !== null) {
+    const isWallJump = basicJump.kind === 'wall_jump';
+    const transition = transitionPlayerState(basicJump.player, 'Air', frame, basicJump.kind, {
+      allowSameState: basicJump.kind !== 'jump',
+    });
+    if (transition.event !== null) {
+      events.push(transition.event);
     }
-
-    // 空中貼牆蹬牆跳（GDD 第 10.1 節）
-    if (currentPlayer.onWallLeft || currentPlayer.onWallRight) {
-      const consumed = consumeInputBuffer(currentBuffer, 'jump');
-      const wallDir = resolveWallDir(currentPlayer);
-      const awayDir: Facing = wallDir === -1 ? 1 : -1;
-      const lockFrames = assertSafeInteger(
-        moveConfig.wallJumpInputLockFrames,
-        'move.wallJumpInputLockFrames',
-      );
-      const lockDir: AxisValue = lockFrames > 0 ? wallDir : 0;
-
-      const wallJumpedPlayer: PlayerState = {
-        ...currentPlayer,
-        vx: mulInt(awayDir, moveConfig.wallJumpHorizontalVelocity),
-        vy: assertSafeInteger(
-          moveConfig.wallJumpVerticalVelocity,
-          'move.wallJumpVerticalVelocity',
-        ),
-        facing: awayDir,
-        onGround: false,
-        coyoteFrames: 0,
-        jumpCutApplied: false,
-        wallJumpLockFrames: lockFrames,
-        wallJumpLockDir: lockDir,
-      };
-      const transition = transitionPlayerState(wallJumpedPlayer, 'Air', frame, 'wall_jump', {
-        allowSameState: true,
-      });
-      if (transition.event !== null) {
-        events.push(transition.event);
-      }
-      return {
-        player: transition.player,
-        inputBuffer: consumed.buffer,
-        nextAttackInstanceId: currentNextAttackId,
-        markers: currentMarkers,
-        nextMarkerId: currentNextMarkerId,
-        events,
-        flags: {
-          justJumped: true,
-          justWallJumped: true,
-          justEndedDash: false,
-          justEndedSwap: false,
-        },
-      };
-    }
+    return {
+      player: transition.player,
+      inputBuffer: basicJump.inputBuffer,
+      nextAttackInstanceId: currentNextAttackId,
+      markers: currentMarkers,
+      nextMarkerId: currentNextMarkerId,
+      events,
+      flags: {
+        justJumped: true,
+        justWallJumped: isWallJump,
+        justEndedDash: isWallJump ? false : justEndedDash,
+        justEndedSwap: false,
+      },
+    };
   }
 
   // 4c. 平 A 緩衝（起手第 1 段，橫劈／上劈／下劈）
@@ -889,6 +934,7 @@ export function stepPlayerStateMachine(
     if (started.event !== null) {
       events.push(started.event);
     }
+    // 平 A 期間沿用一般平台移動，因此衝刺結束／換位完成當幀的速度保留旗標照常傳遞
     return {
       player: started.player,
       inputBuffer: consumed.buffer,
@@ -896,7 +942,12 @@ export function stepPlayerStateMachine(
       markers: currentMarkers,
       nextMarkerId: currentNextMarkerId,
       events,
-      flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+      flags: {
+        justJumped: false,
+        justWallJumped: false,
+        justEndedDash,
+        justEndedSwap,
+      },
     };
   }
 
@@ -952,11 +1003,134 @@ export function stepPlayerStateMachine(
 }
 
 /**
+ * 一般平台移動（Idle／Run／Air 與 MeleeAttack 共用，GDD 第 10.1 節、v0.10 第 10.2 節）：
+ * 水平加減速、重力、可變跳躍截斷、貼牆滑落上限、純整數 AABB 碰撞、土狼時間賦予與著地重置。
+ * - lockFacing：為 true 時朝向維持不變（平 A 起手／判定中鎖定朝向）。
+ * 不做主狀態轉換、不生成判定框（activeHitboxes 一律清空）。純函式。
+ */
+function computePlatformMovement(
+  player: PlayerState,
+  input: InputFrame,
+  world: WorldData,
+  config: TunablesConfig,
+  wasOnGround: boolean,
+  flags: PlayerFrameMoveFlags,
+  lockFacing: boolean,
+): PlayerState {
+  const moveConfig = config.player.move;
+  const maxAirNormalDashUses = assertSafeInteger(
+    config.dash.normalDash.airUses,
+    'config.dash.normalDash.airUses',
+  );
+  const effectiveMoveX = getEffectiveMoveX(player, input.moveX);
+
+  // 朝向更新：平 A 起手／判定中鎖定朝向；蹬牆跳與換位完成當幀維持原朝向不變；其餘情況有有效水平輸入才更新朝向
+  const nextFacing: Facing =
+    lockFacing || flags.justWallJumped || flags.justEndedSwap
+      ? player.facing
+      : effectiveMoveX !== 0
+        ? effectiveMoveX
+        : player.facing;
+
+  // 水平速度更新：蹬牆跳、衝刺結束與換位完成當幀保留精確速度（不套用當幀加減速）
+  let nextVx =
+    flags.justWallJumped || flags.justEndedDash || flags.justEndedSwap
+      ? assertSafeInteger(player.vx, 'player.vx')
+      : updateHorizontalVelocity(player.vx, effectiveMoveX, player.onGround, moveConfig);
+
+  // 垂直速度更新：起跳、衝刺結束與換位完成當幀保留精確垂直速度（次幀恢復重力）；其餘空中幀套用重力與截斷
+  let nextVy = assertSafeInteger(player.vy, 'player.vy');
+  let nextJumpCutApplied = player.jumpCutApplied;
+
+  if (!flags.justJumped && !flags.justEndedDash && !flags.justEndedSwap && !player.onGround) {
+    nextVy = minInt(
+      moveConfig.maxFallSpeed,
+      assertSafeInteger(nextVy + moveConfig.gravity, 'vy'),
+    );
+
+    // 可變跳躍截斷（GDD 第 10.1 節）：上升中放開跳鍵，若 vy < jumpCutVelocity 則設為 jumpCutVelocity，只截斷一次
+    const jumpReleased = (input.released & INPUT_BITS.JUMP) !== 0;
+    if (jumpReleased && !nextJumpCutApplied && nextVy < moveConfig.jumpCutVelocity) {
+      nextVy = assertSafeInteger(moveConfig.jumpCutVelocity, 'move.jumpCutVelocity');
+      nextJumpCutApplied = true;
+    }
+
+    // 貼牆滑落最大落速上限（GDD 第 10.1 節）
+    if (isPlayerWallSliding(player, effectiveMoveX)) {
+      nextVy = minInt(nextVy, moveConfig.wallSlideMaxFallSpeed);
+    }
+  }
+
+  // 純整數 AABB 掃掠碰撞解析
+  const collision = moveAndCollideAabb(
+    {
+      x: player.x,
+      y: player.y,
+      width: player.width,
+      height: player.height,
+    },
+    nextVx,
+    nextVy,
+    world,
+  );
+
+  // 撞擊阻擋面時歸零該軸速度
+  if ((nextVx < 0 && collision.hitLeft) || (nextVx > 0 && collision.hitRight)) {
+    nextVx = 0;
+  }
+  if ((nextVy < 0 && collision.hitTop) || (nextVy > 0 && collision.hitBottom)) {
+    nextVy = 0;
+  }
+
+  const nowOnGround = collision.onGround;
+  let nextCoyoteFrames = player.coyoteFrames;
+  let nextWallJumpLockFrames = player.wallJumpLockFrames;
+  let nextWallJumpLockDir = player.wallJumpLockDir;
+  let nextAirUses = player.dash.airNormalDashUsesLeft;
+
+  if (nowOnGround) {
+    nextCoyoteFrames = 0;
+    nextJumpCutApplied = false;
+    nextWallJumpLockFrames = 0;
+    nextWallJumpLockDir = 0;
+    nextAirUses = maxAirNormalDashUses;
+  } else if (wasOnGround && !flags.justJumped && !flags.justEndedSwap) {
+    // 非起跳離地（走下平台邊緣）：賦予完整土狼時間（GDD 第 10.6 節）
+    nextCoyoteFrames = assertSafeInteger(
+      config.input.coyoteFrames,
+      'config.input.coyoteFrames',
+    );
+  }
+
+  const movedPlayer: PlayerState = {
+    ...clonePlayer(player),
+    x: collision.x,
+    y: collision.y,
+    vx: nextVx,
+    vy: nextVy,
+    facing: nextFacing,
+    onGround: nowOnGround,
+    onWallLeft: collision.onWallLeft,
+    onWallRight: collision.onWallRight,
+    coyoteFrames: nextCoyoteFrames,
+    jumpCutApplied: nextJumpCutApplied,
+    wallJumpLockFrames: nextWallJumpLockFrames,
+    wallJumpLockDir: nextWallJumpLockDir,
+    dash: {
+      ...player.dash,
+      airNormalDashUsesLeft: nextAirUses,
+    },
+    activeHitboxes: [],
+  };
+  return movedPlayer;
+}
+
+/**
  * 階段 4「移動與碰撞」：
  * - Dead：鎖定不動。
  * - HurtStun：依 GDD 第 10.4 節，受重力與碰撞影響，水平速度每幀以地面減速度衰減，不可操作。
  * - IDash／NormalDash：依 GDD 第 10.3 節，暫停重力、vy = 0；啟動與後搖速度為 0，持續幀以固定衝刺速度水平移動。
- * - MeleeAttack：依 GDD 第 10.2 節，空中平 A 不改變水平速度且垂直受重力；地面平 A 水平以地面減速度衰減；判定中階段生成本幀作用中判定框。
+ * - MeleeAttack：依 GDD v0.10 第 10.2 節，移動與 Idle／Run／Air 完全相同但不轉換主狀態；起手／判定中鎖定朝向、後搖依輸入轉向；判定中階段依移動後位置生成本幀作用中判定框。
  * - Idle／Run／Air：更新水平加減速、重力、可變跳躍截斷、貼牆滑落上限、純整數 AABB 碰撞與狀態轉換；著地重置空中一般衝刺次數。
  * 純函式，不修改傳入物件。
  */
@@ -1085,63 +1259,20 @@ export function stepPlayerMoveAndCollide(
   }
 
   if (player.state === 'MeleeAttack') {
-    // 平 A 期間移動（GDD 第 10.2 節）：
-    // - 空中平 A 不改變水平速度，垂直速度照常受重力。
-    // - 地面平 A 水平速度以地面減速度衰減，維持貼地。
-    let nextVx = player.onGround
-      ? decelerateTowardZero(player.vx, moveConfig.groundDecel)
-      : assertSafeInteger(player.vx, 'player.vx');
-    let nextVy = assertSafeInteger(player.vy, 'player.vy');
-    if (!player.onGround || nextVy < 0) {
-      nextVy = minInt(
-        moveConfig.maxFallSpeed,
-        assertSafeInteger(nextVy + moveConfig.gravity, 'vy'),
-      );
-    }
-
-    const collision = moveAndCollideAabb(
-      {
-        x: player.x,
-        y: player.y,
-        width: player.width,
-        height: player.height,
-      },
-      nextVx,
-      nextVy,
+    // 平 A 期間移動（GDD v0.10 第 2.1、10.2 節）：
+    // 水平加減速、重力、可變跳躍截斷、貼牆滑落與蹬牆跳輸入鎖定皆與 Idle／Run／Air 完全相同；
+    // 起手與判定中鎖定朝向（判定框依鎖定朝向跟隨玩家位置），後搖起依水平輸入轉向。
+    // 主狀態維持 MeleeAttack，不因起跳、落空、著地或滑牆被覆寫。
+    const lockFacing = player.melee.phase !== 'recovery';
+    const movedMeleePlayer = computePlatformMovement(
+      player,
+      input,
       world,
+      config,
+      wasOnGround,
+      flags,
+      lockFacing,
     );
-
-    if ((nextVx < 0 && collision.hitLeft) || (nextVx > 0 && collision.hitRight)) {
-      nextVx = 0;
-    }
-    if ((nextVy < 0 && collision.hitTop) || (nextVy > 0 && collision.hitBottom)) {
-      nextVy = 0;
-    }
-
-    const nowOnGround = collision.onGround;
-    const nextAirUses = nowOnGround
-      ? maxAirNormalDashUses
-      : player.dash.airNormalDashUsesLeft;
-
-    const movedMeleePlayer: PlayerState = {
-      ...clonePlayer(player),
-      x: collision.x,
-      y: collision.y,
-      vx: nextVx,
-      vy: nextVy,
-      onGround: nowOnGround,
-      onWallLeft: collision.onWallLeft,
-      onWallRight: collision.onWallRight,
-      coyoteFrames: nowOnGround ? 0 : player.coyoteFrames,
-      jumpCutApplied: nowOnGround ? false : player.jumpCutApplied,
-      wallJumpLockFrames: nowOnGround ? 0 : player.wallJumpLockFrames,
-      wallJumpLockDir: nowOnGround ? 0 : player.wallJumpLockDir,
-      dash: {
-        ...player.dash,
-        airNormalDashUsesLeft: nextAirUses,
-      },
-      activeHitboxes: [],
-    };
 
     const activeHitboxes = buildActiveMeleeHitboxes(movedMeleePlayer, config);
     return {
@@ -1224,106 +1355,9 @@ export function stepPlayerMoveAndCollide(
     };
   }
 
-  const effectiveMoveX = getEffectiveMoveX(player, input.moveX);
-
-  // 朝向更新：蹬牆跳與換位完成當幀維持原朝向不變；其餘情況有有效水平輸入才更新朝向
-  const nextFacing: Facing =
-    flags.justWallJumped || flags.justEndedSwap
-      ? player.facing
-      : effectiveMoveX !== 0
-        ? effectiveMoveX
-        : player.facing;
-
-  // 水平速度更新：蹬牆跳、衝刺結束與換位完成當幀保留精確速度（不套用當幀加減速）
-  let nextVx =
-    flags.justWallJumped || flags.justEndedDash || flags.justEndedSwap
-      ? assertSafeInteger(player.vx, 'player.vx')
-      : updateHorizontalVelocity(player.vx, effectiveMoveX, player.onGround, moveConfig);
-
-  // 垂直速度更新：起跳、衝刺結束與換位完成當幀保留精確垂直速度（次幀恢復重力）；其餘空中幀套用重力與截斷
-  let nextVy = assertSafeInteger(player.vy, 'player.vy');
-  let nextJumpCutApplied = player.jumpCutApplied;
-
-  if (!flags.justJumped && !flags.justEndedDash && !flags.justEndedSwap && !player.onGround) {
-    nextVy = minInt(
-      moveConfig.maxFallSpeed,
-      assertSafeInteger(nextVy + moveConfig.gravity, 'vy'),
-    );
-
-    // 可變跳躍截斷（GDD 第 10.1 節）：上升中放開跳鍵，若 vy < jumpCutVelocity 則設為 jumpCutVelocity，只截斷一次
-    const jumpReleased = (input.released & INPUT_BITS.JUMP) !== 0;
-    if (jumpReleased && !nextJumpCutApplied && nextVy < moveConfig.jumpCutVelocity) {
-      nextVy = assertSafeInteger(moveConfig.jumpCutVelocity, 'move.jumpCutVelocity');
-      nextJumpCutApplied = true;
-    }
-
-    // 貼牆滑落最大落速上限（GDD 第 10.1 節）
-    if (isPlayerWallSliding(player, effectiveMoveX)) {
-      nextVy = minInt(nextVy, moveConfig.wallSlideMaxFallSpeed);
-    }
-  }
-
-  // 純整數 AABB 掃掠碰撞解析
-  const collision = moveAndCollideAabb(
-    {
-      x: player.x,
-      y: player.y,
-      width: player.width,
-      height: player.height,
-    },
-    nextVx,
-    nextVy,
-    world,
-  );
-
-  // 撞擊阻擋面時歸零該軸速度
-  if ((nextVx < 0 && collision.hitLeft) || (nextVx > 0 && collision.hitRight)) {
-    nextVx = 0;
-  }
-  if ((nextVy < 0 && collision.hitTop) || (nextVy > 0 && collision.hitBottom)) {
-    nextVy = 0;
-  }
-
-  const nowOnGround = collision.onGround;
-  let nextCoyoteFrames = player.coyoteFrames;
-  let nextWallJumpLockFrames = player.wallJumpLockFrames;
-  let nextWallJumpLockDir = player.wallJumpLockDir;
-  let nextAirUses = player.dash.airNormalDashUsesLeft;
-
-  if (nowOnGround) {
-    nextCoyoteFrames = 0;
-    nextJumpCutApplied = false;
-    nextWallJumpLockFrames = 0;
-    nextWallJumpLockDir = 0;
-    nextAirUses = maxAirNormalDashUses;
-  } else if (wasOnGround && !flags.justJumped && !flags.justEndedSwap) {
-    // 非起跳離地（走下平台邊緣）：賦予完整土狼時間（GDD 第 10.6 節）
-    nextCoyoteFrames = assertSafeInteger(
-      config.input.coyoteFrames,
-      'config.input.coyoteFrames',
-    );
-  }
-
-  const movedPlayer: PlayerState = {
-    ...clonePlayer(player),
-    x: collision.x,
-    y: collision.y,
-    vx: nextVx,
-    vy: nextVy,
-    facing: nextFacing,
-    onGround: nowOnGround,
-    onWallLeft: collision.onWallLeft,
-    onWallRight: collision.onWallRight,
-    coyoteFrames: nextCoyoteFrames,
-    jumpCutApplied: nextJumpCutApplied,
-    wallJumpLockFrames: nextWallJumpLockFrames,
-    wallJumpLockDir: nextWallJumpLockDir,
-    dash: {
-      ...player.dash,
-      airNormalDashUsesLeft: nextAirUses,
-    },
-    activeHitboxes: [],
-  };
+  const movedPlayer = computePlatformMovement(player, input, world, config, wasOnGround, flags, false);
+  const nowOnGround = movedPlayer.onGround;
+  const nextVx = movedPlayer.vx;
 
   // 更新 Idle／Run／Air 主狀態轉換並記錄日誌
   if (!nowOnGround) {
@@ -1374,7 +1408,8 @@ export function tickPlayerMoveTimers(
   wasOnGround: boolean,
   flags: PlayerFrameMoveFlags,
 ): PlayerState {
-  if (!isBasicMoveState(player.state)) {
+  // 平 A 期間沿用一般平台移動（GDD v0.10 第 10.2 節），土狼時間與蹬牆跳輸入鎖定照常倒數
+  if (!isBasicMoveState(player.state) && player.state !== 'MeleeAttack') {
     return clonePlayer(player);
   }
 

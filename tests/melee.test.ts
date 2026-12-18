@@ -9,7 +9,8 @@ import { divFloor, pxToFixed } from '../src/sim/fixed';
 import { hashSimState } from '../src/sim/hash';
 import type { AttackHitResult, MeleePhase } from '../src/sim/hitbox';
 import { INPUT_BITS, INPUT_MASK_NONE, type InputMask } from '../src/sim/input';
-import { extractStateTransitions, formatStateTransitionLines } from '../src/sim/log';
+import { extractStateTransitions, formatStateTransitionLines, type SimEvent } from '../src/sim/log';
+import { createMarkerPoint } from '../src/sim/marker';
 import { createInitialSimState, type SimState } from '../src/sim/state';
 import { step } from '../src/sim/step';
 import {
@@ -221,7 +222,7 @@ describe('橫劈、上劈、下劈輸入方式與精確判定框（GDD 第 10.2 
     expect(run.targets[1].hitCount).toBe(0);
   });
 
-  it('空中按住下＋平 A ＝ 下劈（40×68px 腳下水平置中），且空中平 A 不改變水平速度、垂直照常受重力', () => {
+  it('空中按住下＋平 A ＝ 下劈（40×68px 腳下水平置中），且空中平 A 的水平加減速與重力和一般空中移動完全相同（v0.10）', () => {
     const { world } = createMeleeTestWorld();
     // 讓玩家從空中帶有固定水平速度 vx = 512 開始
     const airBase = createInitialSimState(
@@ -240,18 +241,30 @@ describe('橫劈、上劈、下劈輸入方式與精確判定框（GDD 第 10.2 
     };
     expect(airMoving.player.onGround).toBe(false);
 
-    // 空中按下＋平 A，且過程中刻意按住左鍵驗證空中平 A 不改變水平速度 vx
+    // 空中按下＋平 A，之後按住左鍵：v0.10 起空中平 A 照常套用空中加減速
     const masks: InputMask[] = [
       INPUT_BITS.DOWN | INPUT_BITS.ATTACK,
       ...Array<InputMask>(8).fill(INPUT_BITS.LEFT),
     ];
     const run = runMeleeSequence(airMoving, masks, goldenConfig, world);
+    // 對照組：相同方向輸入但不按平 A 的一般空中移動
+    const baseline = runMeleeSequence(
+      airMoving,
+      masks.map((m) => m & ~INPUT_BITS.ATTACK),
+      goldenConfig,
+      world,
+    );
 
-    // 確認整個起手與判定中水平速度 vx 維持精確 512，且垂直速度每幀受重力 +64
     for (let i = 0; i < 9; i++) {
-      expect(run.states[i].player.vx).toBe(512);
-      expect(run.states[i].player.vy).toBe(goldenConfig.player.move.gravity * (i + 1));
+      expect(run.states[i].player.state).toBe('MeleeAttack');
+      expect(baseline.states[i].player.state).toBe('Air');
+      expect(run.states[i].player.x).toBe(baseline.states[i].player.x);
+      expect(run.states[i].player.y).toBe(baseline.states[i].player.y);
+      expect(run.states[i].player.vx).toBe(baseline.states[i].player.vx);
+      expect(run.states[i].player.vy).toBe(baseline.states[i].player.vy);
     }
+    // 按住左鍵後水平速度確實改變（不再被鎖定為初速）
+    expect(run.states[8].player.vx).toBeLessThan(512);
 
     const activePlayer = run.states[4].player;
     expect(activePlayer.melee.direction).toBe('down');
@@ -509,5 +522,393 @@ describe('平 A 參數驅動、純函式不可變性與確定性驗證', () => {
     expect(formatStateTransitionLines(runA.transitions)).toEqual(
       formatStateTransitionLines(runB.transitions),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GDD v0.10（2026-12-18 關卡 C 試玩回饋）：平 A 全速邊走邊跳、起手與判定中鎖朝向、
+// 後搖與下一段連擊可轉向、起手／判定中仍不可換位取消。
+// 所有幀數與速度一律從載入的設定推導，避免數值調整後測試失效。
+// ---------------------------------------------------------------------------
+
+const MELEE_STARTUP = goldenConfig.melee.startupFrames;
+const MELEE_ACTIVE = goldenConfig.melee.activeFrames;
+const MELEE_TOTAL =
+  goldenConfig.melee.startupFrames +
+  goldenConfig.melee.activeFrames +
+  goldenConfig.melee.recoveryFrames;
+/** 後搖第 1 幀的索引（第 1 段由幀 0 起手時）。 */
+const MELEE_RECOVERY_START = MELEE_STARTUP + MELEE_ACTIVE;
+
+/** 移除遮罩中的平 A 位元，建立「同樣移動輸入但不出手」的對照組。 */
+function withoutAttack(masks: readonly InputMask[]): InputMask[] {
+  return masks.map((m) => m & ~INPUT_BITS.ATTACK);
+}
+
+/** 斷言兩組逐幀狀態的位置與速度完全相同（整數定點數精確比對）。 */
+function expectSameKinematics(
+  a: readonly SimState[],
+  b: readonly SimState[],
+  from: number,
+  to: number,
+): void {
+  for (let i = from; i < to; i++) {
+    expect({ i, x: a[i].player.x, y: a[i].player.y, vx: a[i].player.vx, vy: a[i].player.vy }).toEqual({
+      i,
+      x: b[i].player.x,
+      y: b[i].player.y,
+      vx: b[i].player.vx,
+      vy: b[i].player.vy,
+    });
+  }
+}
+
+describe('v0.10 平 A 期間全速移動與跳躍（GDD 第 2.1、10.2 節）', () => {
+  it('a) 地面平 A 期間按住左／右可照常加速到最大跑速，位置與速度和不出手時逐幀完全相同', () => {
+    const { world, spawnX, spawnY } = createMeleeTestWorld();
+    const initial = createInitialSimState(goldenConfig, 601, { x: spawnX, y: spawnY }, world);
+
+    for (const dir of [INPUT_BITS.RIGHT, INPUT_BITS.LEFT]) {
+      const masks: InputMask[] = [dir | INPUT_BITS.ATTACK, ...Array<InputMask>(MELEE_TOTAL).fill(dir)];
+      const run = runMeleeSequence(initial, masks, goldenConfig, world);
+      const baseline = runMeleeSequence(initial, withoutAttack(masks), goldenConfig, world);
+
+      for (let i = 0; i < MELEE_TOTAL; i++) {
+        expect(run.states[i].player.state).toBe('MeleeAttack');
+      }
+      expectSameKinematics(run.states, baseline.states, 0, masks.length);
+
+      const sign = dir === INPUT_BITS.RIGHT ? 1 : -1;
+      // 起手第 1 幀就開始移動，不被鎖在原地
+      expect(Math.sign(run.states[0].player.x - initial.player.x)).toBe(sign);
+      // 平 A 結束前已達最大跑速（若設定的加速幀數大於單段總幀數，至少速度持續朝輸入方向增加）
+      const accelFrames = Math.ceil(
+        goldenConfig.player.move.maxRunSpeed / goldenConfig.player.move.groundAccel,
+      );
+      if (accelFrames <= MELEE_TOTAL) {
+        expect(run.states[MELEE_TOTAL - 1].player.vx).toBe(sign * goldenConfig.player.move.maxRunSpeed);
+      } else {
+        expect(Math.abs(run.states[MELEE_TOTAL - 1].player.vx)).toBeGreaterThan(
+          Math.abs(run.states[0].player.vx),
+        );
+      }
+      // 平 A 自然結束後依速度轉回 Run
+      expect(run.states[MELEE_TOTAL].player.state).toBe('Run');
+    }
+  });
+
+  it('a) 全速奔跑中出手不會停步：整段平 A 維持最大跑速', () => {
+    const { world, spawnX, spawnY } = createMeleeTestWorld();
+    const base = createInitialSimState(goldenConfig, 602, { x: spawnX, y: spawnY }, world);
+    const running: SimState = {
+      ...base,
+      prevInputMask: INPUT_BITS.RIGHT,
+      player: { ...base.player, state: 'Run', vx: goldenConfig.player.move.maxRunSpeed },
+    };
+    const masks: InputMask[] = [
+      INPUT_BITS.RIGHT | INPUT_BITS.ATTACK,
+      ...Array<InputMask>(MELEE_TOTAL - 1).fill(INPUT_BITS.RIGHT),
+    ];
+    const run = runMeleeSequence(running, masks, goldenConfig, world);
+    for (let i = 0; i < MELEE_TOTAL; i++) {
+      expect(run.states[i].player.state).toBe('MeleeAttack');
+      expect(run.states[i].player.vx).toBe(goldenConfig.player.move.maxRunSpeed);
+    }
+  });
+
+  it('b) 平 A 起手中起跳與放開跳鍵截斷：軌跡和不出手時完全相同，且主狀態維持 MeleeAttack 直到該段自然結束才轉 Air', () => {
+    const { world, spawnX, spawnY } = createMeleeTestWorld();
+    const initial = createInitialSimState(goldenConfig, 603, { x: spawnX, y: spawnY }, world);
+    const move = goldenConfig.player.move;
+
+    // 幀 0 出手、幀 1 起跳並按住、幀 3 放開跳鍵（上升中觸發可變跳高截斷）
+    const jumpFrame = 1;
+    const releaseFrame = 3;
+    const masks = Array<InputMask>(MELEE_TOTAL + 1).fill(INPUT_MASK_NONE);
+    masks[0] = INPUT_BITS.ATTACK;
+    for (let i = jumpFrame; i < releaseFrame; i++) {
+      masks[i] = INPUT_BITS.JUMP;
+    }
+    const run = runMeleeSequence(initial, masks, goldenConfig, world);
+    const baseline = runMeleeSequence(initial, withoutAttack(masks), goldenConfig, world);
+
+    expectSameKinematics(run.states, baseline.states, 0, masks.length);
+    // 起跳當幀 vy 為跳躍初速，放開跳鍵當幀截斷為 jumpCutVelocity
+    expect(run.states[jumpFrame].player.vy).toBe(move.jumpVelocity);
+    expect(run.states[jumpFrame].player.onGround).toBe(false);
+    if (move.jumpVelocity + (releaseFrame - jumpFrame) * move.gravity < move.jumpCutVelocity) {
+      expect(run.states[releaseFrame].player.vy).toBe(move.jumpCutVelocity);
+      expect(run.states[releaseFrame].player.jumpCutApplied).toBe(true);
+    }
+
+    // 主狀態：整段維持 MeleeAttack，不被移動邏輯覆寫為 Air
+    for (let i = 0; i < MELEE_TOTAL; i++) {
+      expect(run.states[i].player.state).toBe('MeleeAttack');
+      expect(run.states[i].player.melee.comboStep).toBe(1);
+    }
+    // 判定中照常生成判定框
+    expect(run.states[MELEE_STARTUP].player.activeHitboxes).toHaveLength(1);
+    // 自然結束當幀依著地與否轉為 Air 或 Idle／Run（結束前是否已落地由設定決定）
+    const ended = run.states[MELEE_TOTAL].player;
+    expect(ended.state).toBe(ended.onGround ? (ended.vx !== 0 ? 'Run' : 'Idle') : 'Air');
+    // 轉換日誌只記錄出手與自然結束，起跳不另產生轉換
+    const lines = formatStateTransitionLines(
+      extractStateTransitions(
+        (() => {
+          let s = initial;
+          const ev: SimEvent[] = [];
+          for (let i = 0; i < masks.length; i++) {
+            const r = step(s, masks[i], goldenConfig, { world });
+            s = r.state;
+            ev.push(...r.events);
+          }
+          return ev;
+        })(),
+      ),
+    );
+    expect(lines[0]).toBe('F0 Idle -> MeleeAttack (melee_attack)');
+    expect(lines[1]).toMatch(new RegExp(`^F${MELEE_TOTAL} MeleeAttack -> (Air|Idle|Run) \\(melee_end\\)$`));
+    expect(lines).toHaveLength(2);
+  });
+
+  it('b) 平 A 中走下平台邊緣後，於土狼時間內仍可起跳，軌跡與不出手時相同且主狀態維持 MeleeAttack', () => {
+    const bounds = createRoomBounds(0, 0, pxToFixed(1200), pxToFixed(600));
+    const ledgeTopY = pxToFixed(300);
+    const ledgeRightX = pxToFixed(400);
+    const ledge = createSolidRect(
+      'ledge',
+      'platform',
+      createAabb(0, ledgeTopY, ledgeRightX, pxToFixed(20)),
+    );
+    const floor = createSolidRect(
+      'floor',
+      'floor',
+      createAabb(0, pxToFixed(550), pxToFixed(1200), pxToFixed(50)),
+    );
+    const world = createWorld(bounds, [ledge, floor]);
+    // 玩家左緣距平台右緣 2px，按住右鍵數幀即走下平台
+    const initial = createInitialSimState(
+      goldenConfig,
+      604,
+      { x: ledgeRightX - pxToFixed(2), y: ledgeTopY - goldenConfig.player.hitbox.height },
+      world,
+    );
+    expect(initial.player.onGround).toBe(true);
+
+    // 先以對照組找出離地幀，於離地後第 2 幀按跳（在土狼時間內）
+    const probe = runMeleeSequence(
+      initial,
+      Array<InputMask>(MELEE_TOTAL).fill(INPUT_BITS.RIGHT),
+      goldenConfig,
+      world,
+    );
+    const leaveIdx = probe.states.findIndex((s) => !s.player.onGround);
+    expect(leaveIdx).toBeGreaterThanOrEqual(0);
+    const jumpIdx = leaveIdx + 1;
+    expect(jumpIdx - leaveIdx).toBeLessThan(goldenConfig.input.coyoteFrames);
+    expect(jumpIdx).toBeLessThan(MELEE_TOTAL);
+
+    const masks = Array<InputMask>(MELEE_TOTAL).fill(INPUT_BITS.RIGHT);
+    masks[0] = INPUT_BITS.RIGHT | INPUT_BITS.ATTACK;
+    masks[jumpIdx] = INPUT_BITS.RIGHT | INPUT_BITS.JUMP;
+    const run = runMeleeSequence(initial, masks, goldenConfig, world);
+    const baseline = runMeleeSequence(initial, withoutAttack(masks), goldenConfig, world);
+
+    expect(run.states[leaveIdx].player.onGround).toBe(false);
+    expect(run.states[leaveIdx].player.coyoteFrames).toBeGreaterThan(0);
+    expect(run.states[jumpIdx].player.vy).toBe(goldenConfig.player.move.jumpVelocity);
+    expectSameKinematics(run.states, baseline.states, 0, masks.length);
+    for (let i = 0; i < MELEE_TOTAL; i++) {
+      expect(run.states[i].player.state).toBe('MeleeAttack');
+    }
+  });
+});
+
+describe('v0.10 平 A 朝向鎖定與解鎖（GDD 第 10.2 節）', () => {
+  it('c) 起手與判定中按反方向後退：facing 維持揮刀方向、判定框不反轉且跟著玩家位置移動；d) 進入後搖第 1 幀依輸入轉向', () => {
+    const { world, spawnX, spawnY } = createMeleeTestWorld();
+    const initial = createInitialSimState(goldenConfig, 605, { x: spawnX, y: spawnY }, world);
+    expect(initial.player.facing).toBe(1);
+
+    // 幀 0 面向右出手，之後一路按住左鍵後退
+    const masks: InputMask[] = [
+      INPUT_BITS.ATTACK,
+      ...Array<InputMask>(MELEE_TOTAL).fill(INPUT_BITS.LEFT),
+    ];
+    const run = runMeleeSequence(initial, masks, goldenConfig, world);
+
+    for (let i = 0; i < MELEE_RECOVERY_START; i++) {
+      expect(run.states[i].player.facing).toBe(1);
+    }
+    // 確實在後退（向左移動）
+    expect(run.states[MELEE_RECOVERY_START - 1].player.x).toBeLessThan(initial.player.x);
+    expect(run.states[MELEE_RECOVERY_START - 1].player.vx).toBeLessThan(0);
+
+    // 判定中每幀判定框都在右側（面向方向），且隨玩家位置左移
+    const boxXs: number[] = [];
+    for (let i = MELEE_STARTUP; i < MELEE_RECOVERY_START; i++) {
+      const p = run.states[i].player;
+      expect(p.activeHitboxes).toHaveLength(1);
+      expect(p.activeHitboxes[0].box.x).toBe(p.x + p.width);
+      boxXs.push(p.activeHitboxes[0].box.x);
+    }
+    if (boxXs.length >= 2) {
+      expect(boxXs[boxXs.length - 1]).toBeLessThan(boxXs[0]);
+    }
+
+    // 後搖第 1 幀起依水平輸入轉向
+    expect(run.states[MELEE_RECOVERY_START].player.melee.phase).toBe('recovery');
+    expect(run.states[MELEE_RECOVERY_START].player.facing).toBe(-1);
+    expect(run.states[MELEE_RECOVERY_START].player.state).toBe('MeleeAttack');
+  });
+
+  it('d) 接下一段連擊當幀依水平輸入轉向，之後該段起手與判定中再次鎖定朝向', () => {
+    const { world, spawnX, spawnY } = createMeleeTestWorld();
+    const initial = createInitialSimState(goldenConfig, 606, { x: spawnX, y: spawnY }, world);
+
+    const chainFrame = MELEE_TOTAL; // 第 2 段起手幀
+    const masks = Array<InputMask>(MELEE_TOTAL * 2 + 1).fill(INPUT_MASK_NONE);
+    masks[0] = INPUT_BITS.ATTACK;
+    masks[MELEE_RECOVERY_START + 1] = INPUT_BITS.ATTACK; // 後搖中預約第 2 段
+    masks[chainFrame] = INPUT_BITS.LEFT; // 接段當幀按左 → 第 2 段面向左
+    for (let i = chainFrame + 1; i < chainFrame + MELEE_RECOVERY_START; i++) {
+      masks[i] = INPUT_BITS.RIGHT; // 第 2 段起手／判定中按右 → 朝向應維持鎖定為左
+    }
+    masks[chainFrame + MELEE_RECOVERY_START] = INPUT_BITS.RIGHT; // 第 2 段後搖第 1 幀 → 轉右
+
+    const run = runMeleeSequence(initial, masks, goldenConfig, world);
+
+    // 第 1 段後搖未按方向，朝向維持右
+    expect(run.states[MELEE_RECOVERY_START].player.facing).toBe(1);
+    expect(run.states[chainFrame - 1].player.melee.comboQueued).toBe(true);
+
+    // 接段當幀：第 2 段起手，朝向依輸入轉為左
+    expect(run.states[chainFrame].player.melee.comboStep).toBe(2);
+    expect(run.states[chainFrame].player.melee.phase).toBe('startup');
+    expect(run.states[chainFrame].player.facing).toBe(-1);
+
+    // 第 2 段起手／判定中按右：朝向鎖定為左，判定框在左側
+    for (let i = chainFrame; i < chainFrame + MELEE_RECOVERY_START; i++) {
+      expect(run.states[i].player.facing).toBe(-1);
+    }
+    const active2 = run.states[chainFrame + MELEE_STARTUP].player;
+    expect(active2.activeHitboxes[0].box.x).toBe(
+      active2.x - goldenConfig.melee.hitboxHorizontal.width,
+    );
+
+    // 第 2 段後搖第 1 幀：依輸入轉回右
+    expect(run.states[chainFrame + MELEE_RECOVERY_START].player.melee.phase).toBe('recovery');
+    expect(run.states[chainFrame + MELEE_RECOVERY_START].player.facing).toBe(1);
+  });
+
+  it('起手中蹬牆跳：水平速度照常推離牆面、主狀態維持 MeleeAttack，facing 等到後搖才解鎖', () => {
+    const bounds = createRoomBounds(0, 0, pxToFixed(1200), pxToFixed(600));
+    const wallX = pxToFixed(600);
+    const wall = createSolidRect('wall', 'wall', createAabb(wallX, 0, pxToFixed(40), pxToFixed(550)));
+    const floor = createSolidRect(
+      'floor',
+      'floor',
+      createAabb(0, pxToFixed(550), pxToFixed(1200), pxToFixed(50)),
+    );
+    const world = createWorld(bounds, [wall, floor]);
+    const move = goldenConfig.player.move;
+
+    // 空中貼著右側牆面，先推進 1 幀讓碰撞旗標更新為貼右牆
+    const airBase = createInitialSimState(
+      goldenConfig,
+      607,
+      { x: wallX - goldenConfig.player.hitbox.width, y: pxToFixed(200) },
+      world,
+    );
+    const touched = step(airBase, INPUT_BITS.RIGHT, goldenConfig, { world }).state;
+    expect(touched.player.onGround).toBe(false);
+    expect(touched.player.onWallRight).toBe(true);
+    expect(touched.player.facing).toBe(1);
+
+    const wallJumpFrame = 1;
+    const masks = Array<InputMask>(MELEE_TOTAL).fill(INPUT_MASK_NONE);
+    masks[0] = INPUT_BITS.RIGHT | INPUT_BITS.ATTACK;
+    masks[wallJumpFrame] = INPUT_BITS.RIGHT | INPUT_BITS.JUMP;
+    const run = runMeleeSequence(touched, masks, goldenConfig, world);
+
+    const jumped = run.states[wallJumpFrame].player;
+    expect(jumped.state).toBe('MeleeAttack');
+    expect(jumped.melee.phase).toBe('startup');
+    expect(jumped.vx).toBe(-move.wallJumpHorizontalVelocity);
+    expect(jumped.vy).toBe(move.wallJumpVerticalVelocity);
+    expect(jumped.wallJumpLockFrames).toBeGreaterThan(0);
+    expect(jumped.x).toBeLessThan(touched.player.x);
+
+    // 起手／判定中朝向維持鎖定（面向牆），判定框不亂甩
+    for (let i = 0; i < MELEE_RECOVERY_START; i++) {
+      expect(run.states[i].player.state).toBe('MeleeAttack');
+      expect(run.states[i].player.facing).toBe(1);
+    }
+  });
+});
+
+describe('v0.10 平 A 邊走邊打時的換位取消限制不變（GDD 第 2.1、2.2 節）', () => {
+  it('e) 起手／判定中邊走邊按換位：期間不觸發只進 6F 緩衝，於後搖第 1 幀觸發換位', () => {
+    const { world, floorTopY, spawnX, spawnY } = createMeleeTestWorld();
+    const base = createInitialSimState(goldenConfig, 608, { x: spawnX, y: spawnY }, world);
+    const withMarker: SimState = {
+      ...base,
+      markers: [createMarkerPoint(1, pxToFixed(1000), floorTopY, 2, 0)],
+      nextMarkerId: 2,
+    };
+
+    // 換位按下幀：判定中最後一幀，或起手中且距後搖第 1 幀仍在 6F 緩衝內的最早幀
+    const swapFrame = Math.max(1, MELEE_RECOVERY_START - (goldenConfig.input.bufferFrames - 1));
+    expect(swapFrame).toBeLessThan(MELEE_RECOVERY_START);
+
+    const masks = Array<InputMask>(MELEE_RECOVERY_START + 1).fill(INPUT_BITS.RIGHT);
+    masks[0] = INPUT_BITS.RIGHT | INPUT_BITS.ATTACK;
+    masks[swapFrame] = INPUT_BITS.RIGHT | INPUT_BITS.SWAP;
+
+    let s = withMarker;
+    const states: SimState[] = [];
+    const lines: string[] = [];
+    for (let i = 0; i < masks.length; i++) {
+      const r = step(s, masks[i], goldenConfig, { world });
+      s = r.state;
+      states.push(s);
+      lines.push(...formatStateTransitionLines(extractStateTransitions(r.events)));
+    }
+
+    for (let i = swapFrame; i < MELEE_RECOVERY_START; i++) {
+      expect(states[i].player.state).toBe('MeleeAttack');
+      expect(states[i].player.melee.phase === 'startup' || states[i].player.melee.phase === 'active').toBe(true);
+      expect(states[i].inputBuffer.action).toBe('swap');
+      // 期間照常向右移動
+      expect(states[i].player.vx).toBeGreaterThan(0);
+    }
+    expect(states[MELEE_RECOVERY_START].player.state).toBe('Swap');
+    expect(states[MELEE_RECOVERY_START].inputBuffer.action).toBeNull();
+    expect(lines).toEqual([
+      'F0 Idle -> MeleeAttack (melee_attack)',
+      `F${MELEE_RECOVERY_START} MeleeAttack -> Swap (swap_cancel_melee)`,
+    ]);
+  });
+
+  it('e) 起手中起跳後於空中按換位：仍不立即觸發，跳躍不會吃掉換位緩衝，後搖第 1 幀觸發', () => {
+    const { world, floorTopY, spawnX, spawnY } = createMeleeTestWorld();
+    const base = createInitialSimState(goldenConfig, 609, { x: spawnX, y: spawnY }, world);
+    const withMarker: SimState = {
+      ...base,
+      markers: [createMarkerPoint(1, pxToFixed(1000), floorTopY, 2, 0)],
+      nextMarkerId: 2,
+    };
+    const swapFrame = MELEE_RECOVERY_START - 1;
+    const masks = Array<InputMask>(MELEE_RECOVERY_START + 1).fill(INPUT_BITS.JUMP);
+    masks[0] = INPUT_BITS.ATTACK;
+    masks[1] = INPUT_BITS.JUMP;
+    masks[swapFrame] = INPUT_BITS.JUMP | INPUT_BITS.SWAP;
+    const run = runMeleeSequence(withMarker, masks, goldenConfig, world);
+
+    expect(run.states[1].player.onGround).toBe(false);
+    expect(run.states[1].player.state).toBe('MeleeAttack');
+    expect(run.states[swapFrame].player.state).toBe('MeleeAttack');
+    expect(run.states[swapFrame].inputBuffer.action).toBe('swap');
+    expect(run.states[MELEE_RECOVERY_START].player.state).toBe('Swap');
   });
 });

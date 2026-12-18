@@ -1,5 +1,5 @@
 // src/sim/melee.ts｜玩家近戰三段平 A（起手／判定中／後搖、橫劈／上劈／下劈、空中平 A、連段接續、下劈回彈與判定框生成）。
-// 規格依據：GDD v0.9 第 2.1、3、8、9.3、10.2 節。
+// 規格依據：GDD v0.10 第 2.1、3、8、9.3、10.2 節（平 A 期間移動與朝向鎖定由 player.ts 處理）。
 // 全程純整數定點運算（1px = 256 單位），零浮點數，所有遊戲數值皆從 TunablesConfig 讀取。
 
 import type { TunablesConfig } from './config';
