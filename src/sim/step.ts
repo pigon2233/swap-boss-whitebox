@@ -27,6 +27,13 @@ import {
   type InputMask,
 } from './input';
 import { transitionPlayerState, type SimEvent } from './log';
+import {
+  clearAllMarkers,
+  cloneMarkers,
+  INITIAL_MARKER_ID,
+  tickPlaceMarkerCooldown,
+  type MarkerPoint,
+} from './marker';
 import { resolvePlayerMeleeHits } from './melee';
 import {
   NO_PLAYER_FRAME_MOVE_FLAGS,
@@ -44,7 +51,7 @@ import {
   type PlayerState,
   type SimState,
 } from './state';
-import type { WorldData } from './world';
+import { createHazardZone, type HazardZone, type WorldData } from './world';
 
 /** 固定每幀更新順序（對應 GDD 第 9.2 節硬規則）。 */
 export const STEP_STAGE_ORDER = [
@@ -75,6 +82,7 @@ export interface StepStageContext {
   readonly inCombat: boolean;
   readonly rng: RngState;
   readonly inputBuffer: InputBufferState;
+  readonly markers: readonly MarkerPoint[];
   readonly player: PlayerState;
   readonly events: readonly SimEvent[];
 }
@@ -83,6 +91,7 @@ export interface StepStageContext {
 export interface StepStagePatch {
   readonly rng?: RngState;
   readonly inputBuffer?: InputBufferState;
+  readonly markers?: readonly MarkerPoint[];
   readonly player?: PlayerState;
   readonly events?: readonly SimEvent[];
 }
@@ -101,13 +110,15 @@ export interface StepHooks {
 
 /**
  * step 函式可選參數：
- * - 傳入 world 時執行完整白盒房間邏輯（基礎移動、三段平 A、雙模衝刺、硬直移動、Dead 鎖定、reset 與 Dead 自動重置）；
+ * - 傳入 world 時執行完整白盒房間邏輯（基礎移動、三段平 A、雙模衝刺、放置紀錄點、硬直移動、Dead 鎖定、reset 與 Dead 自動重置）；
+ * - 傳入 hazardZones 時與 world.hazards 合併作為本幀有效 Hazard 危險區（禁止放點等判定用）；
  * - 傳入 damageSources 時於階段 5 執行一般化玩家受擊判定；
  * - 傳入 attackTargets 時於階段 5 執行玩家平 A 判定框命中結算；
  * - 未傳入 world 時維持 T-03 純骨架流程，確保既有骨架測試完全相容。
  */
 export interface StepOptions {
   readonly world?: WorldData;
+  readonly hazardZones?: readonly HazardZone[];
   readonly damageSources?: readonly DamageSource[];
   readonly attackTargets?: readonly AttackTarget[];
   readonly hooks?: StepHooks;
@@ -116,6 +127,8 @@ export interface StepOptions {
 interface WorkingStepState {
   inCombat: boolean;
   nextAttackInstanceId: number;
+  nextMarkerId: number;
+  markers: MarkerPoint[];
   rng: RngState;
   inputBuffer: InputBufferState;
   player: PlayerState;
@@ -165,6 +178,7 @@ function applyStageHook(
     inCombat: working.inCombat,
     rng: { ...working.rng },
     inputBuffer: { ...working.inputBuffer },
+    markers: cloneMarkers(working.markers),
     player: clonePlayerForStep(working.player),
     events: [...working.events],
   };
@@ -177,6 +191,9 @@ function applyStageHook(
   }
   if (patch.inputBuffer !== undefined) {
     working.inputBuffer = { ...patch.inputBuffer };
+  }
+  if (patch.markers !== undefined) {
+    working.markers = cloneMarkers(patch.markers);
   }
   if (patch.player !== undefined) {
     working.player = clonePlayerForStep(patch.player);
@@ -208,9 +225,25 @@ export function step(
   const currentMask = assertInputMask(inputMask, 'inputMask');
   const currentFrame = assertSafeInteger(state.frame, 'state.frame');
   const world = options?.world;
+  const injectedHazards = options?.hazardZones;
   const damageSources = options?.damageSources;
   const attackTargets = options?.attackTargets;
   const hooks = options?.hooks;
+
+  // 合併並驗證本幀有效 Hazard 危險區（world.hazards 與 options.hazardZones）
+  const effectiveHazards: HazardZone[] = [];
+  if (world !== undefined) {
+    for (let i = 0; i < world.hazards.length; i++) {
+      const h = world.hazards[i];
+      effectiveHazards.push(createHazardZone(h.id, h.box, h.damage));
+    }
+  }
+  if (injectedHazards !== undefined) {
+    for (let i = 0; i < injectedHazards.length; i++) {
+      const h = injectedHazards[i];
+      effectiveHazards.push(createHazardZone(h.id, h.box, h.damage));
+    }
+  }
 
   // 階段 1：輸入取樣
   const input = sampleInputFrame(currentMask, state.prevInputMask);
@@ -233,6 +266,8 @@ export function step(
   const working: WorkingStepState = {
     inCombat: state.inCombat,
     nextAttackInstanceId: state.nextAttackInstanceId,
+    nextMarkerId: state.nextMarkerId,
+    markers: cloneMarkers(state.markers),
     rng: { ...state.rng },
     inputBuffer: { ...state.inputBuffer },
     player: clonePlayerForStep(state.player),
@@ -281,12 +316,17 @@ export function step(
       input,
       working.inCombat,
       working.nextAttackInstanceId,
+      working.markers,
+      working.nextMarkerId,
+      effectiveHazards,
       currentFrame,
       config,
     );
     working.player = smResult.player;
     working.inputBuffer = smResult.inputBuffer;
     working.nextAttackInstanceId = smResult.nextAttackInstanceId;
+    working.markers = cloneMarkers(smResult.markers);
+    working.nextMarkerId = smResult.nextMarkerId;
     moveFlags = smResult.flags;
     appendEvents(working.events, smResult.events);
   } else if (
@@ -399,8 +439,14 @@ export function step(
         }
       }
       if (dmgResult.fatal) {
-        // Dead 鎖定全部輸入，清除殘留緩衝
+        // Dead 鎖定全部輸入，清除殘留緩衝與全部紀錄點並重設相關狀態（GDD 第 2.1 節；依總指揮規則於 step.ts 處理）
         working.inputBuffer = createEmptyInputBuffer();
+        working.markers = cloneMarkers(clearAllMarkers());
+        working.nextMarkerId = INITIAL_MARKER_ID;
+        working.player = {
+          ...working.player,
+          placeMarkerCooldownFrames: 0,
+        };
       }
     }
   }
@@ -423,10 +469,11 @@ export function step(
     working.player = tickPlayerMoveTimers(working.player, wasOnGround, moveFlags);
   }
 
-  // 6c. 衝刺冷卻（僅於戰鬥中倒數，GDD 第 3、10.3 節）、獨立無敵幀計數器（不隨狀態轉換清除）與狀態幀計數器
+  // 6c. 衝刺與放置紀錄點冷卻（僅於戰鬥中倒數，脫戰放置冷卻立即重置，GDD 第 3、8、10.3 節）、獨立無敵幀與狀態幀計數器
   if (!dashInterruptedByHitThisFrame) {
     working.player = tickDashCooldowns(working.player, working.inCombat);
   }
+  working.player = tickPlaceMarkerCooldown(working.player, working.inCombat);
   // 若本幀階段 5 剛觸發受擊進入 HurtStun／Dead，則保留剛設定的 invulnFrames 與 stateFrame (0)，
   // 使下一幀成為完整 20F 硬直／65F 無敵／60F 死亡自動重置倒數的第 1 幀。
   if (!hurtAppliedThisFrame) {
@@ -463,6 +510,8 @@ export function step(
     const resetResult = resetWhiteboxState(
       {
         ...state,
+        nextMarkerId: working.nextMarkerId,
+        markers: cloneMarkers(working.markers),
         player: working.player,
       },
       config,
@@ -489,6 +538,8 @@ export function step(
     inputBuffer: { ...working.inputBuffer },
     inCombat: working.inCombat,
     nextAttackInstanceId: working.nextAttackInstanceId,
+    nextMarkerId: working.nextMarkerId,
+    markers: cloneMarkers(working.markers),
     spawn: { x: state.spawn.x, y: state.spawn.y },
     player: clonePlayerForStep(working.player),
   };

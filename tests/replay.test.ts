@@ -30,6 +30,7 @@ import {
 } from '../src/sim/replay';
 import { nextRng, type RngState } from '../src/sim/rng';
 import { createAttackHitbox, type AttackHitbox } from '../src/sim/hitbox';
+import { createMarkerPoint, type MarkerPoint } from '../src/sim/marker';
 import {
   createInitialSimState,
   type PlayerDashState,
@@ -347,6 +348,8 @@ const EXPECTED_SIM_STATE_KEYS: ExactKeyMap<SimState> = {
   inputBuffer: true,
   inCombat: true,
   nextAttackInstanceId: true,
+  nextMarkerId: true,
+  markers: true,
   spawn: true,
   player: true,
 };
@@ -408,6 +411,7 @@ const EXPECTED_PLAYER_STATE_KEYS: ExactKeyMap<PlayerState> = {
   melee: true,
   dash: true,
   activeHitboxes: true,
+  placeMarkerCooldownFrames: true,
 };
 
 /** 遞迴收集物件所有葉節點與陣列欄位路徑（供執行期偵測任何漏測或新增欄位）。 */
@@ -460,6 +464,11 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
       },
       inCombat: true,
       nextAttackInstanceId: 7,
+      nextMarkerId: 4,
+      markers: [
+        createMarkerPoint(1, pxToFixed(190), pxToFixed(460), 2, 5),
+        createMarkerPoint(2, pxToFixed(320), pxToFixed(460), 1, 18),
+      ],
       spawn: {
         x: pxToFixed(180),
         y: pxToFixed(420),
@@ -513,6 +522,7 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
             2,
           ),
         ],
+        placeMarkerCooldownFrames: 120,
       },
     };
   }
@@ -542,6 +552,23 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
     nextAttackInstanceId: (b) => ({
       ...b,
       nextAttackInstanceId: b.nextAttackInstanceId + 1,
+    }),
+    nextMarkerId: (b) => ({
+      ...b,
+      nextMarkerId: b.nextMarkerId + 1,
+    }),
+    markers: (b) => ({
+      ...b,
+      markers: [
+        createMarkerPoint(
+          b.markers[0].id,
+          b.markers[0].x + 1,
+          b.markers[0].y,
+          b.markers[0].usesLeft,
+          b.markers[0].placedFrame,
+        ),
+        b.markers[1],
+      ],
     }),
     'spawn.x': (b) => ({ ...b, spawn: { ...b.spawn, x: b.spawn.x + 1 } }),
     'spawn.y': (b) => ({ ...b, spawn: { ...b.spawn, y: b.spawn.y + 1 } }),
@@ -693,6 +720,13 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
         ],
       },
     }),
+    'player.placeMarkerCooldownFrames': (b) => ({
+      ...b,
+      player: {
+        ...b.player,
+        placeMarkerCooldownFrames: b.player.placeMarkerCooldownFrames + 1,
+      },
+    }),
   };
 
   it('編譯期鍵集合與執行期 SimState 所有葉節點／陣列欄位完全一致（新增未納入雜湊欄位時必失敗）', () => {
@@ -835,5 +869,29 @@ describe('hashSimState 全欄位覆蓋與未來新增欄位防護', () => {
       }),
     );
     expect(new Set(hashes).size).toBe(hitboxCases.length);
+  });
+
+  it('陣列欄位 markers 的空陣列、長度、順序與各屬性（id、x、y、usesLeft、placedFrame）改變皆產生不同雜湊', () => {
+    const base = createRichBaseState();
+    const m0 = base.markers[0];
+    const m1 = base.markers[1];
+    const markerCases: readonly (readonly MarkerPoint[])[] = [
+      [],
+      [m0],
+      [m0, m1],
+      [m1, m0],
+      [{ ...m0, id: m0.id + 10 }, m1],
+      [{ ...m0, x: m0.x + 1 }, m1],
+      [{ ...m0, y: m0.y + 1 }, m1],
+      [{ ...m0, usesLeft: m0.usesLeft + 1 }, m1],
+      [{ ...m0, placedFrame: m0.placedFrame + 1 }, m1],
+    ];
+    const hashes = markerCases.map((markers) =>
+      hashSimState({
+        ...base,
+        markers,
+      }),
+    );
+    expect(new Set(hashes).size).toBe(markerCases.length);
   });
 });

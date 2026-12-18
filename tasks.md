@@ -74,15 +74,7 @@
 
 [x] 完成
 
-### T-09　放置紀錄點與紀錄點管理
-- 指派：agy（Antigravity 主力）
-- 輸入檔案：`src/sim/marker.ts`、`src/sim/player.ts`、`src/sim/step.ts`、`src/sim/state.ts`、`src/render/scene.ts`、`tests/marker.test.ts`、`tests/golden/`、`src/sim/hash.ts`、`tests/replay.test.ts`、`logs/T-09.md`
-- 總指揮追加（2026-12-18）：若新增 `SimState`／`PlayerState` 欄位，必須同步加入 `src/sim/hash.ts` 的 `hashSimState` 與 `tests/replay.test.ts` 的全欄位雜湊涵蓋測試；若刻意的結構變更影響黃金重播，必要時才執行 `npm run golden:update`，並在 `logs/<id>.md` 寫明原因與差異。
-- 總指揮追加（2026-12-18）：`resetWhiteboxState` 位於 `src/sim/state.ts`（本卡清單內），重置清除紀錄點接在該函式；Dead 進入點在 `src/sim/damage.ts`（不在清單內，不准改），Dead 清除紀錄點改在 `src/sim/step.ts` 依受擊結算結果（致命傷）處理。
-- 做什麼：獨立按鍵在腳下放置紀錄點，按下當幀生成，之後 15F 後搖；場上最多 2 個，放第 3 個移除最舊的（FIFO，不論剩餘次數）；每點 `usesLeft = 2`；放置冷卻 180F，只在戰鬥中計算，脫戰立即就緒；後搖可被衝刺取消（換位取消由 T-11 接上）；Hazard 區禁止放點；空中放點無效；Dead 與重置時清除全部紀錄點；渲染顯示紀錄點與剩餘次數。對應第 3、6 節漏洞 05、第 8、10.6 節。
-- 驗收方式：`npx vitest run` 通過，涵蓋：第 3 個點移除最舊點、放置冷卻、脫戰冷卻重置、後搖可被衝刺取消、注入的 Hazard 禁止放點、空中放點無效、Dead 與重置清除紀錄點；黃金測試全綠或附重新產生理由。
-- 依賴：T-08
-- 狀態：[ ] 待做
+[x] 完成
 
 ### T-10　4F 換位核心：選點、交換、推擠與取消
 - 指派：agy（Antigravity 主力）

@@ -1,9 +1,10 @@
 // src/render/scene.ts｜渲染場景組裝：整合 Canvas、WorldData 與 SimState 的完整繪製流程。
-// 補齊 T-08 視覺顯示：平 A 作用中判定框、無敵衝刺與一般衝刺顏色區分、無敵衝刺就緒狀態顏色指示（GDD 第 3、6 #07、9.2 節）。
+// 補齊 T-08／T-09 視覺顯示：平 A 作用中判定框、無敵衝刺與一般衝刺顏色區分、無敵衝刺就緒狀態顏色指示，
+// 以及場上全部換位紀錄點位置與剩餘次數（usesLeft）（GDD 第 3、6 #07、8、9.2 節）。
 // 渲染層只讀取狀態，絕不回寫任何欄位。
 
 import { isIDashReady } from '../sim/dash';
-import { divFloor } from '../sim/fixed';
+import { divFloor, maxInt } from '../sim/fixed';
 import type { SimState } from '../sim/state';
 import type { Aabb, WorldData } from '../sim/world';
 import {
@@ -23,6 +24,26 @@ const OUTLINE_LINE_WIDTH = 2;
 
 /** 無敵衝刺就緒外框偏移量（像素整數）。 */
 const READY_RING_OFFSET_PX = 2;
+
+/** 紀錄點渲染尺寸與標註偏移（畫布空間結構常數，像素整數）。 */
+const MARKER_BOX_WIDTH_PX = 16;
+const MARKER_BOX_HEIGHT_PX = 24;
+const MARKER_ANCHOR_SIZE_PX = 4;
+const MARKER_LABEL_OFFSET_Y_PX = 4;
+const MARKER_MIN_BOX_SIZE_PX = 4;
+const MARKER_LABEL_FONT = 'bold 12px monospace';
+
+/** T-09 紀錄點視覺色票（白盒純色塊＋文字標示，GDD 第 8 節）。 */
+export const MARKER_VISUAL_COLORS = {
+  /** 紀錄點主體色塊：亮紫色（與地形灰、玩家灰、衝刺青／橘、平 A 紅明確區分） */
+  fill: '#ab47bc',
+  /** 紀錄點外框色 */
+  outline: '#4a148c',
+  /** 紀錄點腳底精確錨點標記色 */
+  anchorFill: '#4a148c',
+  /** 紀錄點剩餘次數（usesLeft）文字色 */
+  labelColor: '#4a148c',
+} as const;
 
 /** T-08 視覺區分色票（白盒純色塊，GDD 第 3 節、brief.md 第 2 節）。 */
 export const COMBAT_VISUAL_COLORS = {
@@ -109,10 +130,144 @@ function scaleAabbToCanvasRect(
   };
 }
 
+/** 單一紀錄點於畫布上的唯讀渲染描述（由 SimState.markers 純函式推導）。 */
+export interface MarkerRenderDescriptor {
+  readonly id: number;
+  readonly usesLeft: number;
+  readonly label: string;
+  readonly anchorX: number;
+  readonly anchorY: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly labelX: number;
+  readonly labelY: number;
+}
+
 /**
- * 繪製 T-08 戰鬥視覺疊層（純讀取 state 與 world，絕不回寫）：
- * 1. 依無敵衝刺／一般衝刺／就緒狀態重繪玩家色塊與就緒外框；
- * 2. 繪製全部作用中的平 A 判定框（state.player.activeHitboxes）。
+ * 計算房間（定點座標）對應至畫布（像素）的整數百分比縮放比例。
+ * 先將 room.width／room.height 以 fixedToPx 換算為像素，再呼叫 computeViewportScale，
+ * 確保與畫布像素尺寸使用一致單位。
+ */
+function computeRoomPixelScale(
+  roomWidthFixed: number,
+  roomHeightFixed: number,
+  canvasWidth: number,
+  canvasHeight: number,
+): { readonly scaleX: number; readonly scaleY: number } {
+  const roomWidthPx = maxInt(1, fixedToPx(roomWidthFixed));
+  const roomHeightPx = maxInt(1, fixedToPx(roomHeightFixed));
+  return computeViewportScale(roomWidthPx, roomHeightPx, canvasWidth, canvasHeight);
+}
+
+/**
+ * 依當前 SimState 與 WorldData 推導全部場上紀錄點的畫布渲染座標與剩餘次數文字（純函式，唯讀不回寫）。
+ */
+export function buildMarkerRenderDescriptors(
+  state: SimState,
+  world: WorldData,
+  canvasWidth: number,
+  canvasHeight: number,
+): readonly MarkerRenderDescriptor[] {
+  if (state.markers.length === 0) {
+    return [];
+  }
+
+  const room = world.bounds;
+  const { scaleX, scaleY } = computeRoomPixelScale(
+    room.width,
+    room.height,
+    canvasWidth,
+    canvasHeight,
+  );
+
+  const boxWidth = maxInt(
+    MARKER_MIN_BOX_SIZE_PX,
+    divFloor(MARKER_BOX_WIDTH_PX * scaleX, VIEWPORT_PERCENT_BASE),
+  );
+  const boxHeight = maxInt(
+    MARKER_MIN_BOX_SIZE_PX,
+    divFloor(MARKER_BOX_HEIGHT_PX * scaleY, VIEWPORT_PERCENT_BASE),
+  );
+  const halfWidth = divFloor(boxWidth, 2);
+
+  const descriptors: MarkerRenderDescriptor[] = [];
+  for (let i = 0; i < state.markers.length; i++) {
+    const marker = state.markers[i];
+    const anchorX = divFloor(fixedToPx(marker.x) * scaleX, VIEWPORT_PERCENT_BASE);
+    const anchorY = divFloor(fixedToPx(marker.y) * scaleY, VIEWPORT_PERCENT_BASE);
+    const x = anchorX - halfWidth;
+    const y = anchorY - boxHeight;
+
+    descriptors.push({
+      id: marker.id,
+      usesLeft: marker.usesLeft,
+      label: String(marker.usesLeft),
+      anchorX,
+      anchorY,
+      x,
+      y,
+      width: boxWidth,
+      height: boxHeight,
+      labelX: anchorX,
+      labelY: y - MARKER_LABEL_OFFSET_Y_PX,
+    });
+  }
+
+  return descriptors;
+}
+
+/**
+ * 繪製場上全部紀錄點與各自的剩餘次數（唯讀讀取 state.markers，絕不回寫）。
+ */
+function drawMarkers(
+  ctx: CanvasRenderingContext2D,
+  state: SimState,
+  world: WorldData,
+  canvasWidth: number,
+  canvasHeight: number,
+): void {
+  const descriptors = buildMarkerRenderDescriptors(state, world, canvasWidth, canvasHeight);
+  if (descriptors.length === 0) {
+    return;
+  }
+
+  const anchorHalf = divFloor(MARKER_ANCHOR_SIZE_PX, 2);
+  ctx.lineWidth = OUTLINE_LINE_WIDTH;
+  ctx.font = MARKER_LABEL_FONT;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'bottom';
+
+  for (let i = 0; i < descriptors.length; i++) {
+    const d = descriptors[i];
+
+    // 紀錄點主體色塊
+    ctx.fillStyle = MARKER_VISUAL_COLORS.fill;
+    ctx.strokeStyle = MARKER_VISUAL_COLORS.outline;
+    ctx.fillRect(d.x, d.y, d.width, d.height);
+    ctx.strokeRect(d.x, d.y, d.width, d.height);
+
+    // 腳下精確錨點小方塊
+    ctx.fillStyle = MARKER_VISUAL_COLORS.anchorFill;
+    ctx.fillRect(
+      d.anchorX - anchorHalf,
+      d.anchorY - anchorHalf,
+      MARKER_ANCHOR_SIZE_PX,
+      MARKER_ANCHOR_SIZE_PX,
+    );
+
+    // 顯示該紀錄點剩餘次數（usesLeft）
+    ctx.fillStyle = MARKER_VISUAL_COLORS.labelColor;
+    ctx.fillText(d.label, d.labelX, d.labelY);
+  }
+}
+
+/**
+ * 繪製 T-08／T-09 戰鬥與紀錄點視覺疊層（純讀取 state 與 world，絕不回寫）：
+ * 1. 繪製場上所有紀錄點位置與各自的剩餘次數（state.markers）；
+ * 2. 依無敵衝刺／一般衝刺／就緒狀態重繪玩家色塊與就緒外框；
+ * 3. 繪製全部作用中的平 A 判定框（state.player.activeHitboxes）。
  */
 function drawCombatVisuals(
   ctx: CanvasRenderingContext2D,
@@ -121,15 +276,18 @@ function drawCombatVisuals(
   canvasWidth: number,
   canvasHeight: number,
 ): void {
+  // 1. 場上紀錄點與剩餘次數顯示
+  drawMarkers(ctx, state, world, canvasWidth, canvasHeight);
+
   const room = world.bounds;
-  const { scaleX, scaleY } = computeViewportScale(
+  const { scaleX, scaleY } = computeRoomPixelScale(
     room.width,
     room.height,
     canvasWidth,
     canvasHeight,
   );
 
-  // 1. 玩家狀態與衝刺／就緒顏色區分
+  // 2. 玩家狀態與衝刺／就緒顏色區分
   const style = resolvePlayerVisualStyle(state);
   const playerRect = scaleAabbToCanvasRect(
     {

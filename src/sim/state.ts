@@ -23,6 +23,12 @@ import {
   type InputMask,
 } from './input';
 import { createStateTransitionEvent, type StateTransitionEvent } from './log';
+import {
+  assertMarkerPoint,
+  clearAllMarkers,
+  INITIAL_MARKER_ID,
+  type MarkerPoint,
+} from './marker';
 import { createRngState, type RngState } from './rng';
 import type { WorldData } from './world';
 
@@ -164,9 +170,11 @@ export interface PlayerState {
   readonly dash: PlayerDashState;
   /** 本幀作用中的玩家攻擊判定框清單（非判定中為空陣列；供階段 5 結算與渲染層唯讀繪製）。 */
   readonly activeHitboxes: readonly AttackHitbox[];
+  /** 放置紀錄點剩餘冷卻幀數（0 代表就緒；僅於戰鬥中倒數，脫戰立即重置為 0，GDD 第 3、8 節）。 */
+  readonly placeMarkerCooldownFrames: number;
 }
 
-/** 頂層模擬狀態（RNG 內部狀態、上一幀輸入遮罩、單格輸入緩衝與戰鬥狀態皆置於模擬狀態內）。 */
+/** 頂層模擬狀態（RNG 內部狀態、上一幀輸入遮罩、單格輸入緩衝、戰鬥狀態與場上紀錄點皆置於模擬狀態內）。 */
 export interface SimState {
   readonly frame: number;
   readonly rng: RngState;
@@ -176,6 +184,10 @@ export interface SimState {
   readonly inCombat: boolean;
   /** 下一個分配給攻擊實例的唯一正整數識別碼（單調遞增，重置時回復為 1）。 */
   readonly nextAttackInstanceId: number;
+  /** 下一個分配給紀錄點的唯一正整數識別碼（單調遞增，重置與 Dead 清除時回復為 1）。 */
+  readonly nextMarkerId: number;
+  /** 場上所有紀錄點清單（依 FIFO 由舊到新排列，上限讀 config.marker.maxCount）。 */
+  readonly markers: readonly MarkerPoint[];
   /** 白盒起始出生點座標（供自動重置與 reset 輸入還原玩家位置）。 */
   readonly spawn: SpawnPoint;
   readonly player: PlayerState;
@@ -254,6 +266,7 @@ function buildInitialPlayerState(
     melee: createIdleMeleeState(),
     dash: createInitialDashState(config),
     activeHitboxes: [],
+    placeMarkerCooldownFrames: 0,
   };
 }
 
@@ -279,6 +292,8 @@ export function createInitialSimState(
     inputBuffer: createEmptyInputBuffer(),
     inCombat: true,
     nextAttackInstanceId: INITIAL_ATTACK_INSTANCE_ID,
+    nextMarkerId: INITIAL_MARKER_ID,
+    markers: clearAllMarkers(),
     spawn: { x: spawnX, y: spawnY },
     player: buildInitialPlayerState(config, spawnX, spawnY, world),
   };
@@ -292,7 +307,7 @@ export function createInitialSimState(
  * - 回復滿血、位置回出生點、速度歸零、清空無敵幀與已命中 AttackInstanceID。
  * - 維持 inCombat = true。
  * - RNG 回到該輪種子（state.rng.seed）。
- * - 清空輸入緩衝；紀錄點欄位尚未實作（T-09）時自動略過。
+ * - 清空輸入緩衝、清除全部場上紀錄點並重設紀錄點識別碼與放置冷卻。
  * - 記錄一筆狀態轉換事件（from 原狀態 -> 重置後初始狀態）。
  */
 export function resetWhiteboxState(
@@ -323,6 +338,8 @@ export function resetWhiteboxState(
     inputBuffer: createEmptyInputBuffer(),
     inCombat: true,
     nextAttackInstanceId: INITIAL_ATTACK_INSTANCE_ID,
+    nextMarkerId: INITIAL_MARKER_ID,
+    markers: clearAllMarkers(),
     spawn: { x: spawnX, y: spawnY },
     player: resetPlayer,
   };
@@ -359,6 +376,12 @@ export function assertSimStateIntegers(state: SimState): void {
     throw new Error(
       `state.nextAttackInstanceId 必須為正整數，實際值：${state.nextAttackInstanceId}`,
     );
+  }
+  if (state.nextMarkerId <= 0) {
+    throw new Error(`state.nextMarkerId 必須為正整數，實際值：${state.nextMarkerId}`);
+  }
+  for (let i = 0; i < state.markers.length; i++) {
+    assertMarkerPoint(state.markers[i], `state.markers[${i}]`);
   }
 
   const p = state.player;
@@ -447,5 +470,12 @@ export function assertSimStateIntegers(state: SimState): void {
   // 驗證作用中攻擊判定框
   for (let i = 0; i < p.activeHitboxes.length; i++) {
     assertAttackHitbox(p.activeHitboxes[i]);
+  }
+
+  // 驗證放置紀錄點冷卻計數器
+  if (p.placeMarkerCooldownFrames < 0) {
+    throw new Error(
+      `player.placeMarkerCooldownFrames 不可為負數，實際值：${p.placeMarkerCooldownFrames}`,
+    );
   }
 }

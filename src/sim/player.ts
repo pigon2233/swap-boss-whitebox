@@ -31,6 +31,13 @@ import {
 } from './input';
 import { transitionPlayerState, type SimEvent } from './log';
 import {
+  canCancelPlaceMarkerRecovery,
+  cloneMarkers,
+  getPlaceMarkerDurations,
+  tryPlaceMarker,
+  type MarkerPoint,
+} from './marker';
+import {
   buildActiveMeleeHitboxes,
   clearPlayerMeleeState,
   getMeleeTotalFrames,
@@ -38,7 +45,7 @@ import {
   startMeleeAttack,
 } from './melee';
 import type { Facing, PlayerState, PlayerStateKind } from './state';
-import type { WorldData } from './world';
+import type { HazardZone, WorldData } from './world';
 
 /** 本幀移動階段內部傳遞的不可變旗標（不屬於模擬狀態，僅於單步內跨階段傳遞）。 */
 export interface PlayerFrameMoveFlags {
@@ -62,6 +69,8 @@ export interface PlayerStateMachineResult {
   readonly player: PlayerState;
   readonly inputBuffer: InputBufferState;
   readonly nextAttackInstanceId: number;
+  readonly markers: readonly MarkerPoint[];
+  readonly nextMarkerId: number;
   readonly events: readonly SimEvent[];
   readonly flags: PlayerFrameMoveFlags;
 }
@@ -219,7 +228,8 @@ function clonePlayer(player: PlayerState): PlayerState {
  * - HurtStun：硬直幀數未滿前鎖定全部動作（不消耗緩衝）；滿 config.damage.hurtStunFrames 時退出硬直並於同幀恢復可操作（可消費尚未過期的緩衝）。
  * - IDash／NormalDash：依啟動／持續／後搖階段推進；IDash 進入 active 階段時給予獨立無敵幀；滿總幀數時截斷速度、起算冷卻並恢復可操作。
  * - MeleeAttack：依起手／判定中／後搖階段推進；後搖期間可被衝刺取消，或預約接續下一段連段；滿總幀數時接續下一段或退出重置連段。
- * - Idle／Run／Air：依緩衝消費衝刺、跳躍（地面跳／土狼跳／蹬牆跳）或平 A。
+ * - PlaceMarker：按下當幀已生成紀錄點，之後進行 15F 後搖；後搖期間可被衝刺取消（換位取消留 T-11 接上）；滿後搖幀數時退出並允許同幀消費緩衝。
+ * - Idle／Run／Air：依緩衝消費衝刺、跳躍（地面跳／土狼跳／蹬牆跳）、平 A，以及獨立按鍵於地面非 Hazard 區放置紀錄點。
  * 純函式，不修改傳入物件。
  */
 export function stepPlayerStateMachine(
@@ -228,16 +238,24 @@ export function stepPlayerStateMachine(
   input: InputFrame,
   inCombat: boolean,
   nextAttackInstanceId: number,
+  markers: readonly MarkerPoint[],
+  nextMarkerId: number,
+  hazards: readonly HazardZone[],
   frame: number,
   config: TunablesConfig,
 ): PlayerStateMachineResult {
   const safeNextAttackId = assertSafeInteger(nextAttackInstanceId, 'nextAttackInstanceId');
+  const safeNextMarkerId = assertSafeInteger(nextMarkerId, 'nextMarkerId');
+  let currentMarkers = cloneMarkers(markers);
+  let currentNextMarkerId = safeNextMarkerId;
 
   if (player.state === 'Dead') {
     return {
       player: clonePlayer(player),
       inputBuffer: { ...inputBuffer },
       nextAttackInstanceId: safeNextAttackId,
+      markers: currentMarkers,
+      nextMarkerId: currentNextMarkerId,
       events: [],
       flags: NO_PLAYER_FRAME_MOVE_FLAGS,
     };
@@ -266,6 +284,8 @@ export function stepPlayerStateMachine(
         player: currentPlayer,
         inputBuffer: currentBuffer,
         nextAttackInstanceId: currentNextAttackId,
+        markers: currentMarkers,
+        nextMarkerId: currentNextMarkerId,
         events,
         flags: NO_PLAYER_FRAME_MOVE_FLAGS,
       };
@@ -294,6 +314,8 @@ export function stepPlayerStateMachine(
         player: currentPlayer,
         inputBuffer: currentBuffer,
         nextAttackInstanceId: currentNextAttackId,
+        markers: currentMarkers,
+        nextMarkerId: currentNextMarkerId,
         events,
         flags: NO_PLAYER_FRAME_MOVE_FLAGS,
       };
@@ -337,6 +359,8 @@ export function stepPlayerStateMachine(
           player: chained.player,
           inputBuffer: currentBuffer,
           nextAttackInstanceId: chained.nextAttackInstanceId,
+          markers: currentMarkers,
+          nextMarkerId: currentNextMarkerId,
           events,
           flags: NO_PLAYER_FRAME_MOVE_FLAGS,
         };
@@ -385,6 +409,8 @@ export function stepPlayerStateMachine(
               player: dashed.player,
               inputBuffer: consumed.buffer,
               nextAttackInstanceId: currentNextAttackId,
+              markers: currentMarkers,
+              nextMarkerId: currentNextMarkerId,
               events,
               flags: NO_PLAYER_FRAME_MOVE_FLAGS,
             };
@@ -412,6 +438,66 @@ export function stepPlayerStateMachine(
         player: currentPlayer,
         inputBuffer: currentBuffer,
         nextAttackInstanceId: currentNextAttackId,
+        markers: currentMarkers,
+        nextMarkerId: currentNextMarkerId,
+        events,
+        flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+      };
+    }
+  }
+
+  // 3b. PlaceMarker（放置紀錄點後搖，GDD 第 2.1、3、8、10.6 節）
+  if (currentPlayer.state === 'PlaceMarker') {
+    const { totalFrames } = getPlaceMarkerDurations(config);
+    if (currentPlayer.stateFrame >= totalFrames) {
+      // 放置後搖自然結束：恢復基礎移動狀態並允許同幀消費緩衝
+      const exitTransition = transitionPlayerState(
+        currentPlayer,
+        resolveBasicMoveState(currentPlayer),
+        frame,
+        'place_marker_end',
+      );
+      currentPlayer = exitTransition.player;
+      if (exitTransition.event !== null) {
+        events.push(exitTransition.event);
+      }
+    } else {
+      // 後搖期間允許衝刺取消（換位取消留 T-11 接上）；已放置的紀錄點維持保留
+      if (
+        canCancelPlaceMarkerRecovery(currentPlayer, config) &&
+        hasBufferedAction(currentBuffer, 'dash')
+      ) {
+        const dashed = tryStartDash(
+          currentPlayer,
+          inCombat,
+          input.moveX,
+          frame,
+          'dash_cancel_place_marker',
+          config,
+        );
+        if (dashed !== null) {
+          const consumed = consumeInputBuffer(currentBuffer, 'dash');
+          if (dashed.event !== null) {
+            events.push(dashed.event);
+          }
+          return {
+            player: dashed.player,
+            inputBuffer: consumed.buffer,
+            nextAttackInstanceId: currentNextAttackId,
+            markers: currentMarkers,
+            nextMarkerId: currentNextMarkerId,
+            events,
+            flags: NO_PLAYER_FRAME_MOVE_FLAGS,
+          };
+        }
+      }
+
+      return {
+        player: currentPlayer,
+        inputBuffer: currentBuffer,
+        nextAttackInstanceId: currentNextAttackId,
+        markers: currentMarkers,
+        nextMarkerId: currentNextMarkerId,
         events,
         flags: NO_PLAYER_FRAME_MOVE_FLAGS,
       };
@@ -423,12 +509,14 @@ export function stepPlayerStateMachine(
       player: currentPlayer,
       inputBuffer: currentBuffer,
       nextAttackInstanceId: currentNextAttackId,
+      markers: currentMarkers,
+      nextMarkerId: currentNextMarkerId,
       events,
       flags: NO_PLAYER_FRAME_MOVE_FLAGS,
     };
   }
 
-  // 4. Idle／Run／Air 狀態消費單格輸入緩衝
+  // 4. Idle／Run／Air 狀態消費單格輸入緩衝與獨立按鍵動作
   // 4a. 衝刺緩衝（同鍵雙模：無敵衝刺／一般衝刺）
   if (hasBufferedAction(currentBuffer, 'dash')) {
     const dashed = tryStartDash(
@@ -448,6 +536,8 @@ export function stepPlayerStateMachine(
         player: dashed.player,
         inputBuffer: consumed.buffer,
         nextAttackInstanceId: currentNextAttackId,
+        markers: currentMarkers,
+        nextMarkerId: currentNextMarkerId,
         events,
         flags: NO_PLAYER_FRAME_MOVE_FLAGS,
       };
@@ -480,6 +570,8 @@ export function stepPlayerStateMachine(
         player: transition.player,
         inputBuffer: consumed.buffer,
         nextAttackInstanceId: currentNextAttackId,
+        markers: currentMarkers,
+        nextMarkerId: currentNextMarkerId,
         events,
         flags: {
           justJumped: true,
@@ -524,6 +616,8 @@ export function stepPlayerStateMachine(
         player: transition.player,
         inputBuffer: consumed.buffer,
         nextAttackInstanceId: currentNextAttackId,
+        markers: currentMarkers,
+        nextMarkerId: currentNextMarkerId,
         events,
         flags: {
           justJumped: true,
@@ -555,15 +649,53 @@ export function stepPlayerStateMachine(
       player: started.player,
       inputBuffer: consumed.buffer,
       nextAttackInstanceId: started.nextAttackInstanceId,
+      markers: currentMarkers,
+      nextMarkerId: currentNextMarkerId,
       events,
       flags: NO_PLAYER_FRAME_MOVE_FLAGS,
     };
+  }
+
+  // 4d. 獨立按鍵放置紀錄點（不進輸入緩衝；空中／冷卻中／Hazard 區無效，GDD 第 3、6 #05、8、10.6 節）
+  if ((input.pressed & INPUT_BITS.PLACE_MARKER) !== 0) {
+    const placed = tryPlaceMarker(
+      currentPlayer,
+      currentMarkers,
+      currentNextMarkerId,
+      inCombat,
+      hazards,
+      frame,
+      config,
+    );
+    if (placed !== null) {
+      currentPlayer = placed.player;
+      currentMarkers = cloneMarkers(placed.markers);
+      currentNextMarkerId = placed.nextMarkerId;
+      if (placed.event !== null) {
+        events.push(placed.event);
+      }
+      return {
+        player: currentPlayer,
+        inputBuffer: currentBuffer,
+        nextAttackInstanceId: currentNextAttackId,
+        markers: currentMarkers,
+        nextMarkerId: currentNextMarkerId,
+        events,
+        flags: {
+          justJumped: false,
+          justWallJumped: false,
+          justEndedDash,
+        },
+      };
+    }
   }
 
   return {
     player: currentPlayer,
     inputBuffer: currentBuffer,
     nextAttackInstanceId: currentNextAttackId,
+    markers: currentMarkers,
+    nextMarkerId: currentNextMarkerId,
     events,
     flags: {
       justJumped: false,
@@ -774,6 +906,67 @@ export function stepPlayerMoveAndCollide(
       player: {
         ...movedMeleePlayer,
         activeHitboxes,
+      },
+      events: [],
+    };
+  }
+
+  if (player.state === 'PlaceMarker') {
+    // 放置紀錄點後搖期間移動（不可操作：水平以地面減速度自然停住，受重力與地形碰撞影響）
+    let nextVx = player.onGround
+      ? decelerateTowardZero(player.vx, moveConfig.groundDecel)
+      : decelerateTowardZero(player.vx, moveConfig.airDecel);
+    let nextVy = assertSafeInteger(player.vy, 'player.vy');
+    if (!player.onGround || nextVy < 0) {
+      nextVy = minInt(
+        moveConfig.maxFallSpeed,
+        assertSafeInteger(nextVy + moveConfig.gravity, 'vy'),
+      );
+    }
+
+    const collision = moveAndCollideAabb(
+      {
+        x: player.x,
+        y: player.y,
+        width: player.width,
+        height: player.height,
+      },
+      nextVx,
+      nextVy,
+      world,
+    );
+
+    if ((nextVx < 0 && collision.hitLeft) || (nextVx > 0 && collision.hitRight)) {
+      nextVx = 0;
+    }
+    if ((nextVy < 0 && collision.hitTop) || (nextVy > 0 && collision.hitBottom)) {
+      nextVy = 0;
+    }
+
+    const nowOnGround = collision.onGround;
+    const nextAirUses = nowOnGround
+      ? maxAirNormalDashUses
+      : player.dash.airNormalDashUsesLeft;
+
+    return {
+      player: {
+        ...clonePlayer(player),
+        x: collision.x,
+        y: collision.y,
+        vx: nextVx,
+        vy: nextVy,
+        onGround: nowOnGround,
+        onWallLeft: collision.onWallLeft,
+        onWallRight: collision.onWallRight,
+        coyoteFrames: nowOnGround ? 0 : player.coyoteFrames,
+        jumpCutApplied: nowOnGround ? false : player.jumpCutApplied,
+        wallJumpLockFrames: nowOnGround ? 0 : player.wallJumpLockFrames,
+        wallJumpLockDir: nowOnGround ? 0 : player.wallJumpLockDir,
+        dash: {
+          ...player.dash,
+          airNormalDashUsesLeft: nextAirUses,
+        },
+        activeHitboxes: [],
       },
       events: [],
     };

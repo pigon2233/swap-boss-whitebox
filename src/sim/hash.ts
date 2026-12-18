@@ -140,11 +140,23 @@ export function hashSimState(state: SimState): string {
   writer.writeInt(buf.ttl, 'state.inputBuffer.ttl');
   writer.writeInt(buf.pressedFrame, 'state.inputBuffer.pressedFrame');
 
-  // 2. 戰鬥狀態、攻擊實例計數器與白盒出生點
+  // 2. 戰鬥狀態、實例計數器與白盒出生點
   writer.writeBool(state.inCombat);
   writer.writeInt(state.nextAttackInstanceId, 'state.nextAttackInstanceId');
+  writer.writeInt(state.nextMarkerId, 'state.nextMarkerId');
   writer.writeInt(state.spawn.x, 'state.spawn.x');
   writer.writeInt(state.spawn.y, 'state.spawn.y');
+
+  // 2b. 場上紀錄點清單（T-09：先寫長度再逐筆寫入全部欄位，防止邊界碰撞）
+  writer.writeInt(state.markers.length, 'state.markers.length');
+  for (let i = 0; i < state.markers.length; i++) {
+    const m = state.markers[i];
+    writer.writeInt(m.id, `state.markers[${i}].id`);
+    writer.writeInt(m.x, `state.markers[${i}].x`);
+    writer.writeInt(m.y, `state.markers[${i}].y`);
+    writer.writeInt(m.usesLeft, `state.markers[${i}].usesLeft`);
+    writer.writeInt(m.placedFrame, `state.markers[${i}].placedFrame`);
+  }
 
   // 3. 玩家核心狀態、移動接觸／計時器與已命中攻擊實例 ID 清單
   const p = state.player;
@@ -225,6 +237,12 @@ export function hashSimState(state: SimState): string {
     writer.writeInt(hbDirId, `state.player.activeHitboxes[${i}].direction`);
     writer.writeInt(hb.comboStep, `state.player.activeHitboxes[${i}].comboStep`);
   }
+
+  // 7. 玩家放置紀錄點冷卻計數器（T-09）
+  writer.writeInt(
+    p.placeMarkerCooldownFrames,
+    'state.player.placeMarkerCooldownFrames',
+  );
 
   return writer.digestHex();
 }
